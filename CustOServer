@@ -1,5 +1,6 @@
 -- CustOS server v3: save as startup.lua on the SERVER computer
 -- os.pullEvent = os.pullEventRaw  -- uncomment when finished testing
+local net = require("custos_net")
 local PROTOCOL, FILE, TIMEOUT = "custos", "custos.db", 10 * 60 * 1000
 peripheral.find("modem", rednet.open)
 
@@ -10,7 +11,7 @@ if fs.exists(path) then
   db = assert(textutils.unserialize(f.readAll()), "Database is damaged")
   f.close()
 end
-for _, k in ipairs({ "users", "docs", "mail", "doors", "unread" }) do db[k] = db[k] or {} end
+for _, k in ipairs({ "users", "docs", "mail", "doors", "unread", "log" }) do db[k] = db[k] or {} end
 
 local function save()
   local f = assert(fs.open(FILE .. ".tmp", "w"), "Cannot save (disk full?)")
@@ -18,6 +19,34 @@ local function save()
   f.close()
   fs.delete(FILE)
   fs.move(FILE .. ".tmp", FILE)
+  local drive = peripheral.find("drive")
+  local disk = drive and drive.getMountPath()
+  if disk and not pcall(function()
+    local copy = fs.combine(disk, FILE)
+    fs.delete(copy)
+    fs.copy(FILE, copy)
+  end) then printError("Backup failed (disk full?)") end
+end
+local function log(s)
+  db.log[#db.log + 1] = os.date("%d/%m %H:%M ") .. s
+  if #db.log > 100 then table.remove(db.log, 1) end
+  save()
+end
+local function hash(salt, p)
+  local h = p
+  for _ = 1, 50 do h = net.sha(salt .. h) end
+  return h
+end
+local function setSecret(u, kind, p)
+  local salt = net.sha(os.epoch("utc") .. ":" .. math.random(1, 1000000000))
+  u[kind] = { salt = salt, hash = hash(salt, p) }
+end
+local function check(u, kind, p)
+  local s = u and u[kind]
+  return s ~= nil and type(p) == "string" and s.hash == hash(s.salt, p)
+end
+for _, u in pairs(db.users) do -- convert old plain text passwords
+  if type(u.pass) == "string" then setSecret(u, "pass", u.pass) save() end
 end
 
 local function valid(s) return type(s) == "string" and #s <= 24 and s:match("^[%w_%-]+$") end
@@ -33,12 +62,13 @@ if not next(db.users) then
   local name, pass
   repeat write("New admin name: ") name = read():lower() until valid(name)
   repeat write("Password: ") pass = read("*") until pass ~= ""
-  db.users[name] = { pass = pass, level = 5 }
+  db.users[name] = { level = 5 }
+  setSecret(db.users[name], "pass", pass)
   save()
 end
 
 local H = {}
-function H.status(me, r, name) return { level = me.level, unread = db.unread[name] or 0 } end
+function H.status(me, r, name) return { level = me.level, lockdown = db.lockdown, unread = db.unread[name] or 0 } end
 function H.users()
   local t = {}
   for n, u in pairs(db.users) do t[#t + 1] = { name = n, level = u.level } end
@@ -97,23 +127,29 @@ function H.doors(me)
 end
 function H.open(me, r)
   local d = db.doors[r.door]
-  if not d or d.level > me.level then fail("Access denied") end
-  rednet.send(d.id, "open", "custos_door")
+  if not d or d.level > me.level or (db.lockdown and me.level < 5) then fail("Access denied") end
+  net.send(d.id, { a = "open" }, "custos_door")
 end
 function H.passwd(me, r)
   if not text(r.pass, 50) then fail("Bad password") end
-  me.pass = r.pass save()
+  setSecret(me, "pass", r.pass) save()
 end
 function H.adduser(me, r)
   admin(me)
   if not valid(r.user) or db.users[r.user] then fail("Bad or taken name") end
   if not level(r.level) or not text(r.pass, 50) then fail("Bad level or password") end
-  db.users[r.user] = { pass = r.pass, level = level(r.level) } save()
+  db.users[r.user] = { level = level(r.level) }
+  setSecret(db.users[r.user], "pass", r.pass) save()
 end
 function H.setlevel(me, r, name)
   admin(me)
   if not db.users[r.user] or r.user == name or not level(r.level) then fail("Can't do that") end
   db.users[r.user].level = level(r.level) save()
+end
+function H.setpass(me, r)
+  admin(me)
+  if not db.users[r.user] or not text(r.pass, 50) then fail("Can't do that") end
+  setSecret(db.users[r.user], "pass", r.pass) save()
 end
 function H.deluser(me, r, name)
   admin(me)
@@ -130,21 +166,62 @@ function H.deldoor(me, r)
   db.doors[r.door or ""] = nil save()
 end
 
+function H.setpin(me, r)
+  if type(r.pin) ~= "string" or not r.pin:match("^%d+$") or #r.pin < 4 or #r.pin > 8 then fail("PIN must be 4-8 digits") end
+  setSecret(me, "pin", r.pin) save()
+end
+function H.setcard(me, r)
+  admin(me)
+  local u, card = db.users[r.user], tonumber(r.card)
+  if not u or (r.card and not card) then fail("Bad user or card ID") end
+  if card then
+    for _, other in pairs(db.users) do if other.card == card then other.card = nil end end
+  end
+  u.card = card save()
+end
+function H.lockdown(me) admin(me) db.lockdown = not db.lockdown save() end
+function H.log(me) admin(me) return { list = db.log } end
+local logged = { write = true, delete = true, open = true, passwd = true, setpin = true, adduser = true,
+  setpass = true, setlevel = true, deluser = true, adddoor = true, deldoor = true, lockdown = true, setcard = true }
+
 local sessions, fails = {}, {}
 local function handle(id, r)
   local now = os.epoch("utc")
-  if r.a == "login" then
+  if r.a == "login" or r.a == "keypad" or r.a == "card" then
     sessions[id] = nil
+    local door, doorName
+    if r.a ~= "login" then
+      for n, d in pairs(db.doors) do if d.id == id then door, doorName = d, n end end
+      if not door then fail("Door not registered") end
+    end
     local f = fails[id] or { n = 0, untilTime = 0 }
     fails[id] = f
     if now < f.untilTime then fail("Locked. Wait a minute.") end
+    if r.a == "card" then
+      r.user = nil
+      for n, x in pairs(db.users) do if x.card and x.card == r.card then r.user = n end end
+    end
     local u = db.users[r.user]
-    if not u or u.pass ~= r.pass then
+    local good
+    if r.a == "card" then good = u ~= nil
+    elseif door then good = check(u, "pin", r.pin) else good = check(u, "pass", r.pass) end
+    if not good then
+      log("FAILED " .. r.a .. " " .. tostring(r.user):sub(1, 24) .. " at #" .. id)
       f.n = f.n + 1
       if f.n >= 5 then f.n, f.untilTime = 0, now + 60000 end
       fail("Wrong login")
     end
-    fails[id], sessions[id] = nil, { name = r.user, seen = now }
+    fails[id] = nil
+    if door then
+      if u.level < door.level or (db.lockdown and u.level < 5) then
+        log("DENIED " .. r.user .. " " .. doorName)
+        fail("Access denied")
+      end
+      log(r.user .. " " .. r.a .. " " .. doorName)
+      return { ok = true }
+    end
+    sessions[id] = { name = r.user, seen = now }
+    log(r.user .. " login at #" .. id)
     return {}
   end
   local s = sessions[id]
@@ -153,16 +230,21 @@ local function handle(id, r)
   if not r.poll then s.seen = now end
   if r.a == "logout" then sessions[id] = nil return {} end
   if not H[r.a] then fail("Unknown request") end
-  return H[r.a](me, r, s.name) or {}
+  local res = H[r.a](me, r, s.name) or {}
+  local target = tostring(r.doc or r.door or r.user or "")
+  if logged[r.a] then log(s.name .. " " .. r.a .. " " .. target)
+  elseif r.a == "read" and db.docs[r.doc].level >= 3 then log(s.name .. " read " .. target) end
+  return res
 end
 
 print("CustOS server running. ID: " .. os.getComputerID())
 while true do
-  local id, r = rednet.receive(PROTOCOL)
+  local id, m = rednet.receive(PROTOCOL)
+  local r = net.open(id, m, PROTOCOL)
   if type(r) == "table" then
     local ok, res = pcall(handle, id, r)
     if not ok then res = { err = tostring(res) } end
     res.n = r.n
-    rednet.send(id, res, PROTOCOL)
+    net.send(id, res, PROTOCOL)
   end
 end
