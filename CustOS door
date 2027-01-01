@@ -1,0 +1,68 @@
+-- CustOS door keypad: save as startup.lua on each DOOR computer (advanced)
+-- os.pullEvent = os.pullEventRaw
+local net = require("custos_net")
+local SERVER_ID = 0 -- your server's ID
+local SIDE = "back"
+peripheral.find("modem", rednet.open)
+redstone.setOutput(SIDE, false)
+
+local user, pin, stage, status = "", "", 1, ""
+local closing, idle
+local keypad = { "123", "456", "789", "<0>" } -- < clears, > enters
+
+local function draw()
+  term.setBackgroundColor(colors.black)
+  term.clear()
+  term.setTextColor(colors.white)
+  term.setCursorPos(2, 1) term.write("CustOS door #" .. os.getComputerID())
+  term.setCursorPos(2, 3) term.write("User: " .. user)
+  term.setCursorPos(2, 4) term.write(stage == 1 and "Type name, then Enter" or "PIN: " .. ("*"):rep(#pin))
+  for r, row in ipairs(keypad) do
+    for c = 1, 3 do
+      term.setCursorPos(c * 6 - 3, r * 2 + 4)
+      term.setBackgroundColor(colors.gray)
+      term.write("  " .. row:sub(c, c) .. "  ")
+    end
+  end
+  term.setBackgroundColor(colors.black)
+  term.setCursorPos(2, 14) term.write(status)
+end
+local function reset() user, pin, stage = "", "", 1 end
+local function open()
+  redstone.setOutput(SIDE, true)
+  closing, status = os.startTimer(3), "Door open"
+end
+local function press(k)
+  if k == "<" then reset()
+  elseif k == ">" then
+    if stage == 1 then stage = user ~= "" and 2 or 1
+    else
+      net.send(SERVER_ID, { a = "keypad", user = user, pin = pin }, "custos")
+      status = "Checking..."
+      reset()
+    end
+  elseif stage == 2 and #pin < 8 then pin = pin .. k end
+end
+
+while true do
+  draw()
+  local e, a, x, y = os.pullEvent()
+  if e == "char" then
+    if stage == 1 then user = (user .. a:lower()):sub(1, 24)
+    elseif a:match("%d") then press(a) end
+  elseif e == "key" and a == keys.enter then press(">")
+  elseif e == "key" and a == keys.backspace then
+    if stage == 1 then user = user:sub(1, -2) else pin = pin:sub(1, -2) end
+  elseif e == "mouse_click" then
+    local r, c = (y - 4) / 2, math.floor((x + 3) / 6)
+    if keypad[r] and c >= 1 and c <= 3 then press(keypad[r]:sub(c, c)) end
+  elseif e == "rednet_message" and a == SERVER_ID then
+    local m = net.open(a, x, y)
+    if m and (m.a == "open" or m.ok) then open()
+    elseif m and m.err then status = m.err end
+  elseif e == "timer" and a == closing then
+    redstone.setOutput(SIDE, false)
+    status = ""
+  elseif e == "timer" and a == idle then reset() status = "" end
+  if e == "char" or e == "key" or e == "mouse_click" then idle = os.startTimer(20) end
+end
