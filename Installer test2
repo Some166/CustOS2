@@ -96,7 +96,7 @@ if fs.exists(path) then
   db = assert(textutils.unserialize(f.readAll()), "Database is damaged")
   f.close()
 end
-for _, k in ipairs({ "users", "docs", "mail", "doors", "unread", "log" }) do db[k] = db[k] or {} end
+for _, k in ipairs({ "users", "docs", "mail", "doors", "unread", "log", "news", "passes", "recent" }) do db[k] = db[k] or {} end
 
 local function save()
   local f = assert(fs.open(FILE .. ".tmp", "w"), "Cannot save (disk full?)")
@@ -152,7 +152,42 @@ if not next(db.users) then
   save()
 end
 
+local busy, pending = {}, {}
+local function can(u, x) return u.level >= x.level and (not x.dept or u.level == 5 or u.dept == x.dept) end
+local function event(s)
+  db.recent[#db.recent + 1] = os.date("%H:%M ") .. s
+  if #db.recent > 12 then table.remove(db.recent, 1) end
+  log(s)
+end
+local function enter(u, n, door, who)
+  if not can(u, door) or (db.lockdown and u.level < 5) then event("DENIED " .. who .. " " .. n) fail("Access denied") end
+  local b, now = door.airlock and busy[door.airlock], os.epoch("utc")
+  if b and b.door ~= n and now - b.time < 4000 then fail("Airlock busy") end
+  if door.airlock then busy[door.airlock] = { door = n, time = now } end
+  event(who .. " opened " .. n)
+end
 local H = {}
+function H.news() return { list = db.news } end
+function H.announce(me, r)
+  admin(me)
+  if not text(r.text, 100) then fail("1-100 characters") end
+  db.news[#db.news + 1] = os.date("%d/%m ") .. r.text
+  if #db.news > 20 then table.remove(db.news, 1) end
+  save()
+end
+function H.setdept(me, r)
+  admin(me)
+  if not db.users[r.user] or not valid(r.dept) then fail("Can't do that") end
+  db.users[r.user].dept = r.dept ~= "none" and r.dept or nil
+  save()
+end
+function H.addpass(me, r)
+  admin(me)
+  local card, l, mins = tonumber(r.card), level(r.level), tonumber(r.minutes)
+  if not card or not l or l > 4 or not mins or not text(r.name, 24) then fail("Bad pass details") end
+  db.passes[card] = { name = r.name, level = l, dept = r.dept, expires = os.epoch("utc") + mins * 60000 }
+  save()
+end
 function H.status(me, r, name) return { level = me.level, lockdown = db.lockdown, unread = db.unread[name] or 0 } end
 function H.users()
   local t = {}
@@ -162,13 +197,13 @@ end
 function H.docs(me)
   local t = {}
   for n, d in pairs(db.docs) do
-    if me.level >= d.level then t[#t + 1] = { name = n, level = d.level, author = d.author } end
+    if can(me, d) then t[#t + 1] = { name = n, level = d.level, author = d.author } end
   end
   return { list = t }
 end
 local function getDoc(me, r)
   local d = db.docs[r.doc]
-  if not d or d.level > me.level then fail("No such document") end
+  if not d or not can(me, d) then fail("No such document") end
   return d
 end
 function H.read(me, r, name)
@@ -180,9 +215,12 @@ function H.write(me, r, name)
   if not valid(r.doc) then fail("Names: letters, numbers, _ -") end
   if r.new and old then fail("That name is taken") end
   if old then l = old.level end
+  local dept = r.dept
+  if old then dept = old.dept end
+  if (old and not can(me, old)) or (dept and (not valid(dept) or (me.level < 5 and dept ~= me.dept))) then fail("Wrong department") end
   if not l or l > me.level then fail("Clearance too low") end
   if type(r.text) ~= "string" or #r.text > 20000 then fail("Document too long") end
-  db.docs[r.doc] = { text = r.text, level = l, author = old and old.author or name }
+  db.docs[r.doc] = { text = r.text, level = l, dept = dept, author = old and old.author or name }
   save()
 end
 function H.delete(me, r, name)
@@ -206,13 +244,15 @@ end
 function H.doors(me)
   local t = {}
   for n, d in pairs(db.doors) do
-    if me.level >= d.level then t[#t + 1] = { name = n, level = d.level } end
+    if can(me, d) then t[#t + 1] = { name = n, level = d.level } end
   end
   return { list = t }
 end
 function H.open(me, r)
   local d = db.doors[r.door]
-  if not d or d.level > me.level or (db.lockdown and me.level < 5) then fail("Access denied") end
+  if not d then fail("Access denied") end
+  if d.secure then fail("Use card and PIN at the door") end
+  enter(me, r.door, d, r.who)
   net.send(d.id, { a = "open" }, "custos_door")
 end
 function H.passwd(me, r)
@@ -244,7 +284,8 @@ end
 function H.adddoor(me, r)
   admin(me)
   if not valid(r.door) or not tonumber(r.id) or not level(r.level) then fail("Bad door details") end
-  db.doors[r.door] = { id = tonumber(r.id), level = level(r.level) } save()
+  db.doors[r.door] = { id = tonumber(r.id), level = level(r.level),
+    dept = r.dept, airlock = r.airlock, secure = r.secure == true } save()
 end
 function H.deldoor(me, r)
   admin(me)
@@ -267,46 +308,53 @@ end
 function H.lockdown(me) admin(me) db.lockdown = not db.lockdown save() end
 function H.log(me) admin(me) return { list = db.log } end
 local logged = { write = true, delete = true, open = true, passwd = true, setpin = true, adduser = true,
-  setpass = true, setlevel = true, deluser = true, adddoor = true, deldoor = true, lockdown = true, setcard = true }
+  setpass = true, setlevel = true, deluser = true, adddoor = true, deldoor = true, lockdown = true, setcard = true, announce = true, setdept = true, addpass = true }
 
 local sessions, fails = {}, {}
 local function handle(id, r)
   local now = os.epoch("utc")
-  if r.a == "login" or r.a == "keypad" or r.a == "card" then
-    sessions[id] = nil
+  if r.a == "monitor" then return { lockdown = db.lockdown, recent = db.recent, news = db.news[#db.news] } end
+  if r.a == "login" or r.a == "keypad" or r.a == "card" or r.a == "pin2" then
     local door, doorName
-    if r.a ~= "login" then
+    if r.a == "login" then sessions[id] = nil
+    else
       for n, d in pairs(db.doors) do if d.id == id then door, doorName = d, n end end
       if not door then fail("Door not registered") end
     end
     local f = fails[id] or { n = 0, untilTime = 0 }
     fails[id] = f
     if now < f.untilTime then fail("Locked. Wait a minute.") end
-    if r.a == "card" then
-      r.user = nil
-      for n, x in pairs(db.users) do if x.card and x.card == r.card then r.user = n end end
-    end
-    local u = db.users[r.user]
-    local good
-    if r.a == "card" then good = u ~= nil
-    elseif door then good = check(u, "pin", r.pin) else good = check(u, "pass", r.pass) end
-    if not good then
-      log("FAILED " .. r.a .. " " .. tostring(r.user):sub(1, 24) .. " at #" .. id)
+    local function bad()
       f.n = f.n + 1
       if f.n >= 5 then f.n, f.untilTime = 0, now + 60000 end
-      fail("Wrong login")
+      log("FAILED " .. r.a .. " at #" .. id)
+      fail("Not accepted")
     end
-    fails[id] = nil
-    if door then
-      if u.level < door.level or (db.lockdown and u.level < 5) then
-        log("DENIED " .. r.user .. " " .. doorName)
-        fail("Access denied")
+    local name, u = r.user, db.users[r.user]
+    if r.a == "card" then
+      name, u = nil, nil
+      for n, x in pairs(db.users) do if x.card and x.card == r.card then name, u = n, x end end
+      if not u then
+        local p = db.passes[r.card]
+        if not p or p.expires < now or door.secure then bad() end
+        enter(p, doorName, door, "visitor " .. p.name)
+        return { ok = true }
       end
-      log(r.user .. " " .. r.a .. " " .. doorName)
-      return { ok = true }
-    end
-    sessions[id] = { name = r.user, seen = now }
-    log(r.user .. " login at #" .. id)
+      if door.secure then pending[id] = { user = name, time = now } return { needpin = true } end
+    elseif r.a == "pin2" then
+      local p = pending[id]
+      pending[id] = nil
+      name = p and now - p.time < 20000 and p.user
+      u = db.users[name or ""]
+      if not check(u, "pin", r.pin) then bad() end
+    elseif r.a == "keypad" then
+      if door.secure then fail("Card required") end
+      if not check(u, "pin", r.pin) then bad() end
+    elseif not check(u, "pass", r.pass) then bad() end
+    fails[id] = nil
+    if door then enter(u, doorName, door, name) return { ok = true } end
+    sessions[id] = { name = name, seen = now }
+    log(name .. " login at #" .. id)
     return {}
   end
   local s = sessions[id]
@@ -315,6 +363,7 @@ local function handle(id, r)
   if not r.poll then s.seen = now end
   if r.a == "logout" then sessions[id] = nil return {} end
   if not H[r.a] then fail("Unknown request") end
+  r.who = s.name
   local res = H[r.a](me, r, s.name) or {}
   local target = tostring(r.doc or r.door or r.user or "")
   if logged[r.a] then log(s.name .. " " .. r.a .. " " .. target)
@@ -363,22 +412,23 @@ end
 
 local function at(x, y, s, fg, bg)
   term.setCursorPos(x, y)
-  term.setTextColor(fg or colors.white)
-  term.setBackgroundColor(bg or colors.black)
+  term.setTextColor(fg or colors.black)
+  term.setBackgroundColor(bg or colors.white)
   term.write(s)
 end
-local function bar(y, s, bg) at(1, y, (" " .. s .. (" "):rep(W)):sub(1, W), colors.white, bg) end
+local function bar(y, s, bg, fg) at(1, y, (" " .. s .. (" "):rep(W)):sub(1, W), fg or colors.white, bg) end
+term.setPaletteColor(colors.blue, 0x0078D7)
 
 local function header(title, buttons)
-  term.setBackgroundColor(colors.black)
+  term.setBackgroundColor(colors.white)
   term.clear()
-  bar(1, "CustOS", colors.blue)
-  bar(2, title, colors.gray)
+  bar(1, title, colors.lightGray, colors.black)
   local x, spots = W + 1, {}
   for i = #(buttons or {}), 1, -1 do
     local label = " " .. buttons[i] .. " "
     x = x - #label - 1
-    at(x, 1, label, colors.black, colors.lightBlue)
+    local n = buttons[i]
+    at(x, 1, label, colors.white, (n == "Back" or n == "Cancel" or n == "Delete") and colors.red or colors.blue)
     spots[#spots + 1] = { from = x, to = x + #label - 1, name = buttons[i] }
   end
   return spots
@@ -403,9 +453,9 @@ local function send(req)
 end
 local function ask(label, secret)
   header(label)
-  at(2, 4, "(leave empty to cancel)", colors.lightGray)
-  at(2, 6, "> ", colors.lightBlue)
-  term.setTextColor(colors.white)
+  at(2, 4, "(leave empty to skip or cancel)", colors.gray)
+  at(2, 6, "> ", colors.blue)
+  term.setTextColor(colors.black)
   term.setCursorBlink(true)
   local s = read(secret and "*" or nil)
   if s ~= "" then return s end
@@ -422,7 +472,7 @@ local function pick(title, build, back)
       local spots = header(title, { back or "Back" })
       for row = 1, H - 3 do
         local item = items[row + scroll]
-        if item then bar(row + 3, item[1], row % 2 == 0 and colors.black or colors.gray) end
+        if item then bar(row + 3, item[1], row % 2 == 0 and colors.lightGray or colors.white, colors.black) end
       end
       local e, a, x, y = os.pullEvent()
       if e == "mouse_click" then
@@ -523,6 +573,29 @@ local function messages()
   end
 end
 
+local function printDoc(title, str)
+  local p = peripheral.find("printer")
+  if not p then return notice("No printer attached") end
+  local y, h = 1, 0
+  local function page()
+    if not p.newPage() then return false end
+    p.setPageTitle(title)
+    local _, ph = p.getPageSize()
+    y, h = 1, ph
+    return true
+  end
+  if not page() then return notice("Printer needs paper and ink") end
+  for line in (str .. "\n"):gmatch("(.-)\n") do
+    repeat
+      if y > h then p.endPage() if not page() then return notice("Out of paper or ink") end end
+      p.setCursorPos(1, y)
+      p.write(line:sub(1, 25))
+      line, y = line:sub(26), y + 1
+    until line == ""
+  end
+  p.endPage()
+end
+
 local function documents()
   while true do
     local choice = pick("Documents", function()
@@ -533,15 +606,17 @@ local function documents()
       return items
     end)
     if not choice then return end
-    local name, level, str, new = choice, nil, "", choice == true
+    local name, level, str, new, dept = choice, nil, "", choice == true, nil
     if new then
       name = ask("Document name (no spaces)")
       name = name and name:lower()
       level = name and ask("Clearance level 1-5")
+      dept = level and ask("Department (empty = everyone)")
     else
       local d = send({ a = "read", doc = name })
       if d then
-        local b = editor(name, d.text, true, d.canDelete and { "Delete", "Edit", "Back" } or { "Edit", "Back" })
+        local b = editor(name, d.text, true, d.canDelete and { "Print", "Delete", "Edit", "Back" } or { "Print", "Edit", "Back" })
+        if b == "Print" then printDoc(name, d.text) end
         if b == "Delete" and ask("Type yes to delete") == "yes" then send({ a = "delete", doc = name }) end
         if b == "Edit" then str = d.text else name = nil end
       else name = nil end
@@ -550,7 +625,7 @@ local function documents()
       while true do
         local b
         b, str = editor("Editing " .. name, str, false, { "Save", "Cancel" })
-        if b == "Cancel" or send({ a = "write", doc = name, level = level, text = str, new = new }) then break end
+        if b == "Cancel" or send({ a = "write", doc = name, level = level, dept = dept and dept:lower(), text = str, new = new }) then break end
       end
     end
   end
@@ -574,7 +649,12 @@ local function doors(isAdmin)
       local n = ask("Door name")
       local id = n and ask("Door computer ID")
       local l = id and ask("Clearance level 1-5")
-      if l then send({ a = "adddoor", door = n:lower(), id = id, level = l }) end
+      if l then
+        local dept = ask("Department (empty = everyone)")
+        local lock = ask("Airlock group (empty = none)")
+        local secure = ask("Need card AND PIN? type yes") == "yes"
+        send({ a = "adddoor", door = n:lower(), id = id, level = l, dept = dept and dept:lower(), airlock = lock, secure = secure })
+      end
     elseif choice == false then
       local n = ask("Door to remove")
       if n then send({ a = "deldoor", door = n:lower() }) end
@@ -590,24 +670,33 @@ end
 local function users()
   while true do
     local choice = pick("Users (click to manage)", function()
-      local items = { { "+ Add user", true } }
+      local items = { { "+ Add user", true }, { "+ Visitor pass (temporary)", false } }
       for _, u in ipairs(list("users", true)) do
         items[#items + 1] = { ("[L%d] %s"):format(u.level, u.name), u.name }
       end
       return items
     end)
-    if not choice then return end
-    if choice == true then
+    if choice == nil then return end
+    if choice == false then
+      local n = ask("Visitor name")
+      local c = n and ask("Card ID (shown on a door)")
+      local l = c and ask("Clearance level 1-4")
+      local m = l and ask("Minutes until it expires")
+      if m then send({ a = "addpass", name = n, card = c, level = l, minutes = m, dept = ask("Department (empty = none)") }) end
+    elseif choice == true then
       local n = ask("New username")
       local l = n and ask("Clearance level 1-5")
       local p = l and ask("Their password", true)
       if p then send({ a = "adduser", user = n:lower(), level = l, pass = p }) end
     else
-      local l = ask(choice .. ": 1-5, pass, card, nocard, delete")
+      local l = ask(choice .. ": 1-5,dept,pass,card,nocard,delete")
       if l == "delete" then send({ a = "deluser", user = choice })
       elseif l == "card" then
         local c = ask("Card ID (shown on a door screen)")
         if c then send({ a = "setcard", user = choice, card = c }) end
+      elseif l == "dept" then
+        local d = ask("Department name, or none")
+        if d then send({ a = "setdept", user = choice, dept = d:lower() }) end
       elseif l == "nocard" then send({ a = "setcard", user = choice })
       elseif l == "pass" then
         local p = ask("New password for " .. choice, true)
@@ -617,42 +706,79 @@ local function users()
   end
 end
 
+local function settings()
+  local c = pick("Settings", function() return { { "Change password", "pass" }, { "Set door PIN", "pin" } } end)
+  local v = c and ask(c == "pass" and "New password" or "New door PIN (4-8 digits)", true)
+  if v then send(c == "pass" and { a = "passwd", pass = v } or { a = "setpin", pin = v }) end
+end
+local function news(isAdmin)
+  local c = pick("Announcements", function()
+    local res, items = call({ a = "news", poll = true }), {}
+    if isAdmin then items[1] = { "+ Post announcement", true } end
+    for i = res and #res.list or 0, 1, -1 do items[#items + 1] = { res.list[i], res.list[i] } end
+    return items
+  end)
+  if c == true then
+    local t = ask("Announcement")
+    if t then send({ a = "announce", text = t }) end
+  elseif c then editor("Announcement", c, true, { "Back" }) end
+end
+local function activity()
+  local c = pick("Activity log", function()
+    local res, items = call({ a = "log", poll = true }), {}
+    for i = res and #res.list or 0, 1, -1 do items[#items + 1] = { res.list[i], res.list[i] } end
+    return items
+  end)
+  if c then editor("Log entry", c, true, { "Back" }) end
+end
+
 local function desktop(name)
+  local s = { level = 0, unread = 0 }
   while true do
-    local level = 0
-    local choice = pick("Logged in as " .. name, function()
-      local s = call({ a = "status", poll = true }) or { unread = 0, level = level }
-      level = s.level
-      local items = {
-        { "Messages" .. (s.unread > 0 and " (" .. s.unread .. " new)" or ""), "msg" },
-        { "Documents", "docs" }, { "Doors", "doors" }, { "Change password", "pass" }, { "Set door PIN", "pin" },
-      }
-      if level == 5 then
-        items[#items + 1] = { "Manage users", "users" }
-        items[#items + 1] = { "Activity log", "log" }
-        items[#items + 1] = { "Lockdown: " .. (s.lockdown and "ON" or "off"), "lock" }
-      elseif s.lockdown then items[#items + 1] = { "** LOCKDOWN **" } end
-      return items
-    end, "Log out")
-    if not choice then call({ a = "logout" }) return end
-    if choice == "msg" then messages()
-    elseif choice == "docs" then documents()
-    elseif choice == "doors" then doors(level == 5)
-    elseif choice == "users" then users()
-    elseif choice == "lock" then send({ a = "lockdown" })
-    elseif choice == "pin" then
-      local p = ask("New door PIN (4-8 digits)", true)
-      if p then send({ a = "setpin", pin = p }) end
-    elseif choice == "log" then
-      local entry = pick("Activity log (newest first)", function()
-        local items, res = {}, call({ a = "log" })
-        for i = res and #res.list or 0, 1, -1 do items[#items + 1] = { res.list[i], res.list[i] } end
-        return items
-      end)
-      if entry then editor("Log entry", entry, true, { "Back" }) end
-    else
-      local p = ask("New password", true)
-      if p then send({ a = "passwd", pass = p }) end
+    s = call({ a = "status", poll = true }) or s
+    local res = call({ a = "news", poll = true })
+    local admin = s.level == 5
+    local apps = {
+      { "Messages" .. (s.unread > 0 and " (" .. s.unread .. ")" or ""), messages, colors.orange },
+      { "Documents", documents, colors.green },
+      { "Doors", function() doors(admin) end, colors.brown },
+      { "News", function() news(admin) end, colors.purple },
+      { "Settings", settings, colors.gray },
+    }
+    if admin then
+      apps[#apps + 1] = { "Users", users, colors.cyan }
+      apps[#apps + 1] = { "Activity", activity, colors.magenta }
+      apps[#apps + 1] = { "Lockdown " .. (s.lockdown and "ON" or "off"), function() send({ a = "lockdown" }) end, colors.red }
+    end
+    term.setBackgroundColor(colors.blue)
+    term.clear()
+    for i, app in ipairs(apps) do
+      app.x, app.y = 2 + ((i - 1) % 3) * 17, 2 + math.floor((i - 1) / 3) * 4
+      for row = 0, 2 do at(app.x, app.y + row, (" "):rep(15), colors.white, app[3]) end
+      at(app.x + 1, app.y + 1, app[1]:sub(1, 14), colors.white, app[3])
+    end
+    if s.lockdown then at(2, H - 2, " FACILITY LOCKDOWN ", colors.white, colors.red) end
+    local last = res and res.list[#res.list]
+    if last then at(2, H - 1, last:sub(1, W - 2), colors.white, colors.blue) end
+    bar(H, "", colors.black)
+    at(1, H, " Start ", colors.white, colors.gray)
+    at(10, H, name, colors.white, colors.black)
+    at(W - 5, H, textutils.formatTime(os.time("local"), true), colors.white, colors.black)
+    local timer = os.startTimer(3)
+    while true do
+      local e, a, x, y = os.pullEvent()
+      if e == "timer" and a == timer then break end
+      if e == "mouse_click" then
+        if y == H and x <= 7 then
+          if pick("Start", function() return { { "Log out", true } } end) then call({ a = "logout" }) return end
+          break
+        end
+        local clicked
+        for _, app in ipairs(apps) do
+          if x >= app.x and x < app.x + 15 and y >= app.y and y < app.y + 3 then clicked = app end
+        end
+        if clicked then clicked[2]() break end
+      end
     end
   end
 end
@@ -709,11 +835,11 @@ local function press(k)
   elseif k == ">" then
     if stage == 1 then stage = user ~= "" and 2 or 1
     else
-      net.send(SERVER_ID, { a = "keypad", user = user, pin = pin }, "custos")
+      net.send(SERVER_ID, { a = stage == 3 and "pin2" or "keypad", user = user, pin = pin }, "custos")
       status = "Checking..."
       reset()
     end
-  elseif stage == 2 and #pin < 8 then pin = pin .. k end
+  elseif stage >= 2 and #pin < 8 then pin = pin .. k end
 end
 
 while true do
@@ -735,13 +861,43 @@ while true do
     if keypad[r] and c >= 1 and c <= 3 then press(keypad[r]:sub(c, c)) end
   elseif e == "rednet_message" and a == SERVER_ID then
     local m = net.open(a, x, y)
-    if m and (m.a == "open" or m.ok) then open()
+    if m and m.needpin then reset() stage, status = 3, "Card OK. Enter PIN"
+    elseif m and (m.a == "open" or m.ok) then open()
     elseif m and m.err then status = status:match("^Card #%d+") and status:match("^Card #%d+") .. ": " .. m.err or m.err end
   elseif e == "timer" and a == closing then
     redstone.setOutput(SIDE, false)
     status = ""
   elseif e == "timer" and a == idle then reset() status = "" end
   if e == "char" or e == "key" or e == "mouse_click" then idle = os.startTimer(20) end
+end
+]==]
+files["custos_monitor"] = [==[
+-- CustOS status monitor: computer with a modem and an advanced monitor
+local net = require("custos_net")
+local SERVER_ID = 0
+peripheral.find("modem", rednet.open)
+local mon = assert(peripheral.find("monitor"), "No monitor attached")
+mon.setTextScale(0.5)
+local function line(y, s, bg)
+  local w = mon.getSize()
+  mon.setCursorPos(1, y)
+  mon.setBackgroundColor(bg or colors.black)
+  mon.write((" " .. s .. (" "):rep(w)):sub(1, w))
+end
+while true do
+  net.send(SERVER_ID, { a = "monitor" }, "custos")
+  local id, m = rednet.receive("custos", 3)
+  local d = id == SERVER_ID and net.open(id, m, "custos")
+  mon.setBackgroundColor(colors.black)
+  mon.clear()
+  if d then
+    line(1, d.lockdown and "LOCKDOWN ACTIVE" or "Facility status: normal", d.lockdown and colors.red or colors.green)
+    line(2, d.news or "No announcements", colors.blue)
+    for i, s in ipairs(d.recent) do line(3 + i, s) end
+  else
+    line(1, "Server offline", colors.gray)
+  end
+  sleep(3)
 end
 ]==]
 
@@ -754,10 +910,10 @@ end
 term.clear()
 term.setCursorPos(1, 1)
 print("CustOS installer. This computer's ID: " .. os.getComputerID())
-local roles = { "custos_server", "custos_client", "custos_door" }
+local roles = { "custos_server", "custos_client", "custos_door", "custos_monitor" }
 local role
 repeat
-  write("1 = server, 2 = terminal, 3 = door: ")
+  write("1 = server, 2 = terminal, 3 = door, 4 = monitor: ")
   role = roles[tonumber(read())]
 until role
 
