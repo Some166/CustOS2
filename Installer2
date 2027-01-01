@@ -1,0 +1,1779 @@
+-- CustOS installer: put on any CustOS computer as startup.lua
+local files = {}
+files["custos_net"] = [==[
+-- CustOS shared security: save as custos_net.lua on EVERY CustOS computer
+local b, N = bit32, {}
+local K = {}
+do -- SHA-256 constants, from the cube and square roots of primes
+  local p = 2
+  while #K < 64 do
+    local prime = true
+    for d = 2, math.floor(math.sqrt(p)) do if p % d == 0 then prime = false end end
+    if prime then K[#K + 1] = math.floor((p ^ (1 / 3) % 1) * 2 ^ 32) end
+    p = p + 1
+  end
+end
+local H0 = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 }
+
+function N.sha(msg)
+  local bits = #msg * 8
+  msg = msg .. "\128" .. ("\0"):rep((55 - #msg) % 64)
+  for i = 7, 0, -1 do msg = msg .. string.char(math.floor(bits / 256 ^ i) % 256) end
+  local H = { table.unpack(H0) }
+  for chunk = 1, #msg, 64 do
+    local w = {}
+    for i = 0, 15 do
+      local x, y, z, v = msg:byte(chunk + i * 4, chunk + i * 4 + 3)
+      w[i] = x * 16777216 + y * 65536 + z * 256 + v
+    end
+    for i = 16, 63 do
+      local x, y = w[i - 15], w[i - 2]
+      w[i] = (w[i - 16] + w[i - 7] + b.bxor(b.rrotate(x, 7), b.rrotate(x, 18), b.rshift(x, 3))
+        + b.bxor(b.rrotate(y, 17), b.rrotate(y, 19), b.rshift(y, 10))) % 2 ^ 32
+    end
+    local a, c, d, e, f, g, h, j = table.unpack(H)
+    for i = 0, 63 do
+      local t1 = j + b.bxor(b.rrotate(f, 6), b.rrotate(f, 11), b.rrotate(f, 25))
+        + b.bxor(b.band(f, g), b.band(b.bnot(f), h)) + K[i + 1] + w[i]
+      local t2 = b.bxor(b.rrotate(a, 2), b.rrotate(a, 13), b.rrotate(a, 22))
+        + b.bxor(b.band(a, c), b.band(a, d), b.band(c, d))
+      j, h, g, f, e, d, c, a = h, g, f, (e + t1) % 2 ^ 32, d, c, a, (t1 + t2) % 2 ^ 32
+    end
+    for i, v in ipairs({ a, c, d, e, f, g, h, j }) do H[i] = (H[i] + v) % 2 ^ 32 end
+  end
+  return ("%08x%08x%08x%08x%08x%08x%08x%08x"):format(table.unpack(H))
+end
+
+local key
+local function getKey()
+  if not key then
+    local f = assert(fs.open("custos.key", "r"), "Missing custos.key")
+    key = N.sha(f.readLine() or "")
+    f.close()
+  end
+  return key
+end
+local function crypt(nonce, s)
+  local out = {}
+  for i = 1, #s, 32 do
+    local pad = N.sha(getKey() .. nonce .. i)
+    for j = 0, math.min(31, #s - i) do
+      out[#out + 1] = string.char(b.bxor(s:byte(i + j), tonumber(pad:sub(j * 2 + 1, j * 2 + 2), 16)))
+    end
+  end
+  return table.concat(out)
+end
+local function mac(s) return N.sha(getKey() .. N.sha(getKey() .. s)) end
+
+local seen = {}
+function N.send(to, data, proto)
+  local nonce = os.getComputerID() .. ":" .. os.epoch("utc") .. ":" .. math.random(1, 1000000000)
+  local c = crypt(nonce, textutils.serialize(data))
+  rednet.send(to, { nonce = nonce, c = c, mac = mac(nonce .. "|" .. to .. "|" .. proto .. "|" .. c) }, proto)
+end
+-- Returns the data, or nil if it is forged, old, replayed or uses another key
+function N.open(from, m, proto)
+  if type(m) ~= "table" or type(m.nonce) ~= "string" or type(m.c) ~= "string" then return end
+  local id, time = m.nonce:match("^(%d+):(%d+):%d+$")
+  if tonumber(id) ~= from or math.abs(os.epoch("utc") - tonumber(time)) > 15000 or seen[m.nonce] then return end
+  if m.mac ~= mac(m.nonce .. "|" .. os.getComputerID() .. "|" .. proto .. "|" .. m.c) then return end
+  seen[m.nonce] = true
+  return textutils.unserialize(crypt(m.nonce, m.c))
+end
+return N
+]==]
+files["custos_server"] = [==[
+-- CustOS server v3: save as startup.lua on the SERVER computer
+-- os.pullEvent = os.pullEventRaw  -- uncomment when finished testing
+local net = require("custos_net")
+local PROTOCOL, FILE, TIMEOUT = "custos", "custos.db", 30 * 60 * 1000
+peripheral.find("modem", rednet.open)
+
+local db = {}
+local path = fs.exists(FILE) and FILE or FILE .. ".tmp"
+if fs.exists(path) then
+  local f = fs.open(path, "r")
+  db = assert(textutils.unserialize(f.readAll()), "Database is damaged")
+  f.close()
+end
+for _, k in ipairs({ "users", "docs", "mail", "doors", "unread", "log", "news", "passes", "recent", "depts", "folders", "airlocks", "signs", "screens" }) do db[k] = db[k] or {} end
+
+local function save()
+  local f = assert(fs.open(FILE .. ".tmp", "w"), "Cannot save (disk full?)")
+  f.write(textutils.serialize(db))
+  f.close()
+  fs.delete(FILE)
+  fs.move(FILE .. ".tmp", FILE)
+  local path
+  for _, drive in ipairs({ peripheral.find("drive") }) do
+    if drive.getDiskID() ~= db.breachDisk then path = path or drive.getMountPath() end
+  end
+  if path and not pcall(function()
+    local copy = fs.combine(path, FILE)
+    fs.delete(copy)
+    fs.copy(FILE, copy)
+  end) then printError("Backup failed (disk full?)") end
+end
+local function log(s)
+  db.log[#db.log + 1] = os.date("%d/%m %H:%M ") .. s
+  if #db.log > 200 then table.remove(db.log, 1) end
+  save()
+end
+local function hash(salt, p)
+  local h = p
+  for _ = 1, 50 do h = net.sha(salt .. h) end
+  return h
+end
+local function setSecret(u, kind, p)
+  local salt = net.sha(os.epoch("utc") .. ":" .. math.random(1, 1000000000))
+  u[kind] = { salt = salt, hash = hash(salt, p) }
+end
+local function check(u, kind, p)
+  local s = u and u[kind]
+  return s ~= nil and type(p) == "string" and s.hash == hash(s.salt, p)
+end
+for _, u in pairs(db.users) do -- convert old plain text passwords
+  if type(u.pass) == "string" then setSecret(u, "pass", u.pass) save() end
+end
+
+local function valid(s) return type(s) == "string" and #s <= 24 and s:match("^[%w_%-]+$") end
+local function level(s)
+  local n = tonumber(s)
+  if n and n >= 1 and n <= 5 and n % 1 == 0 then return n end
+end
+local function text(s, max) return type(s) == "string" and s ~= "" and #s <= max end
+local function fail(m) error(m, 0) end
+local function admin(me) if me.level < 5 then fail("Admins only") end end
+
+if not next(db.users) then
+  local name, pass
+  repeat write("New admin name: ") name = read():lower() until valid(name)
+  repeat write("Password: ") pass = read("*") until pass ~= ""
+  db.users[name] = { level = 5 }
+  db.owner = name
+  setSecret(db.users[name], "pass", pass)
+  save()
+end
+
+local busy, pending = {}, {}
+local door_seen, screens_seen, opened = {}, {}, {}
+local function can(u, x) return u.level >= x.level and (not x.dept or u.level == 5 or u.dept == x.dept) end
+local function event(s)
+  db.recent[#db.recent + 1] = os.date("%H:%M ") .. s
+  if #db.recent > 12 then table.remove(db.recent, 1) end
+  log(s)
+end
+local function enter(u, n, door, who)
+  local why = (db.lockdown and u.level < 5 and "lockdown") or (u.level < door.level and "clearance too low") or (not can(u, door) and "wrong department")
+  if why then event("DENIED at " .. n .. ": " .. who .. " (" .. why .. ")") fail("Access denied") end
+  local b, now = door.airlock and busy[door.airlock], os.epoch("utc")
+  if b and b.door ~= n and now - b.time < 4000 then event("DENIED at " .. n .. ": " .. who .. " (airlock busy)") fail("Airlock busy") end
+  opened[n] = now
+  if door.airlock then busy[door.airlock] = { door = n, time = now } end
+  event(who .. " opened " .. n)
+end
+for _, box in pairs(db.mail) do -- convert old one-line messages
+  for i, m in ipairs(box) do
+    if type(m) == "string" then
+      local from, body = m:match("^(.-): (.*)$")
+      db.mailid = (db.mailid or 0) + 1
+      box[i] = { id = db.mailid, from = from or "?", subject = (body or m):sub(1, 30), body = body or m, time = "" }
+    end
+  end
+end
+local H = {}
+function H.unlock(me, r) if not check(me, "pass", r.pass) then fail("Wrong password") end end
+function H.lists()
+  local res = { users = {} }
+  for n in pairs(db.users) do res.users[#res.users + 1] = n end
+  table.sort(res.users)
+  for _, k in ipairs({ "depts", "folders", "airlocks" }) do
+    res[k] = {}
+    for n in pairs(db[k]) do res[k][#res[k] + 1] = n end
+    table.sort(res[k])
+  end
+  return res
+end
+function H.addlist(me, r)
+  if r.kind ~= "folders" then admin(me) end
+  if (r.kind ~= "folders" and r.kind ~= "depts" and r.kind ~= "airlocks") or not valid(r.item) then fail("Bad name") end
+  db[r.kind][r.item] = true save()
+end
+function H.news() return { list = db.news } end
+function H.announce(me, r)
+  admin(me)
+  if not text(r.text, 100) then fail("1-100 characters") end
+  db.news[#db.news + 1] = os.date("%d/%m ") .. r.text
+  if #db.news > 20 then table.remove(db.news, 1) end
+  save()
+end
+function H.lockuser(me, r, name)
+  admin(me)
+  local mins = tonumber(r.minutes)
+  if not db.users[r.user] or r.user == name or not mins or mins < 0 or mins > 10080 then fail("Can't do that") end
+  db.users[r.user].lockedUntil = mins > 0 and os.epoch("utc") + mins * 60000 or nil
+  save()
+end
+function H.setdept(me, r)
+  admin(me)
+  if not db.users[r.user] or not valid(r.dept) then fail("Can't do that") end
+  db.users[r.user].dept = r.dept ~= "none" and r.dept or nil
+  save()
+end
+function H.addpass(me, r)
+  admin(me)
+  local card, l, mins = tonumber(r.card), level(r.level), tonumber(r.minutes)
+  if not card or not l or l > 4 or not mins or not text(r.name, 24) then fail("Bad pass details") end
+  db.passes[card] = { name = r.name, level = l, dept = r.dept, expires = os.epoch("utc") + mins * 60000 }
+  save()
+end
+function H.status(me, r, name) local n = 0
+  for _, m in ipairs(db.mail[name] or {}) do if not m.read then n = n + 1 end end
+  return { level = me.level, owner = name == db.owner, lockdown = db.lockdown, unread = n, news = db.news[#db.news] } end
+function H.users()
+  local t = {}
+  for n, u in pairs(db.users) do t[#t + 1] = { name = n, level = u.level, locked = (u.lockedUntil or 0) > os.epoch("utc") } end
+  return { list = t }
+end
+function H.docs(me, r)
+  local t, q = {}, type(r.q) == "string" and r.q:lower()
+  for n, d in pairs(db.docs) do
+    if can(me, d) and (not q or n:find(q, 1, true) or d.text:lower():find(q, 1, true)) then
+      t[#t + 1] = { name = n, level = d.level, folder = d.folder }
+    end
+  end
+  return { list = t }
+end
+local function getDoc(me, r)
+  local d = db.docs[r.doc]
+  if not d or not can(me, d) then fail("No such document") end
+  return d
+end
+function H.read(me, r, name)
+  local d = getDoc(me, r)
+  return { text = d.text, canDelete = me.level == 5 or d.author == name }
+end
+function H.write(me, r, name)
+  local old, l = db.docs[r.doc], level(r.level)
+  if not valid(r.doc) then fail("Names: letters, numbers, _ -") end
+  if r.new and old then fail("That name is taken") end
+  if old then l = old.level end
+  local dept = r.dept
+  if old then dept = old.dept end
+  if (old and not can(me, old)) or (dept and (not valid(dept) or (me.level < 5 and dept ~= me.dept))) then fail("Wrong department") end
+  if not l or l > me.level then fail("Clearance too low") end
+  if type(r.text) ~= "string" or #r.text > 20000 then fail("Document too long") end
+  db.docs[r.doc] = { text = r.text, level = l, dept = dept, folder = (old and old.folder) or (not old and valid(r.folder) and r.folder) or nil,
+    author = old and old.author or name }
+  save()
+end
+function H.delete(me, r, name)
+  local d = getDoc(me, r)
+  if me.level < 5 and d.author ~= name then fail("Not allowed") end
+  db.docs[r.doc] = nil save()
+end
+function H.inbox(me, r, name) return { list = db.mail[name] or {} } end
+local function mail(name, id)
+  for i, m in ipairs(db.mail[name] or {}) do if m.id == id then return m, i end end
+end
+function H.readmail(me, r, name)
+  local m = mail(name, r.id)
+  if m and not m.read then m.read = true save() end
+end
+function H.delmail(me, r, name)
+  local m, i = mail(name, r.id)
+  if m then table.remove(db.mail[name], i) save() end
+end
+function H.send(me, r, name)
+  if not db.users[r.to] then fail("No such user") end
+  if not text(r.subject, 40) or not text(r.text, 2000) then fail("Needs a subject and a message") end
+  local box = db.mail[r.to] or {}
+  db.mailid = (db.mailid or 0) + 1
+  box[#box + 1] = { id = db.mailid, from = name, subject = r.subject, body = r.text, time = os.date("%d/%m %H:%M") }
+  if #box > 30 then table.remove(box, 1) end
+  db.mail[r.to] = box
+  save()
+end
+function H.move(me, r)
+  local d = getDoc(me, r)
+  d.folder = valid(r.folder) and r.folder or nil
+  save()
+end
+function H.doors(me)
+  local t = {}
+  for n, d in pairs(db.doors) do
+    if can(me, d) then t[#t + 1] = { name = n, level = d.level } end
+  end
+  return { list = t }
+end
+function H.open(me, r)
+  local d = db.doors[r.door]
+  if not d then fail("Access denied") end
+  if d.secure then event("DENIED at " .. r.door .. ": " .. r.who .. " (needs card and PIN)") fail("Use card and PIN at the door") end
+  enter(me, r.door, d, r.who)
+  net.send(d.id, { a = "open" }, "custos_door")
+end
+function H.passwd(me, r)
+  if not text(r.pass, 50) then fail("Bad password") end
+  setSecret(me, "pass", r.pass) save()
+end
+function H.adduser(me, r)
+  admin(me)
+  if not valid(r.user) or db.users[r.user] then fail("Bad or taken name") end
+  if not level(r.level) or not text(r.pass, 50) then fail("Bad level or password") end
+  db.users[r.user] = { level = level(r.level) }
+  setSecret(db.users[r.user], "pass", r.pass) save()
+end
+function H.setlevel(me, r, name)
+  admin(me)
+  if not db.users[r.user] or r.user == name or not level(r.level) then fail("Can't do that") end
+  db.users[r.user].level = level(r.level) save()
+end
+function H.setpass(me, r)
+  admin(me)
+  if not db.users[r.user] or not text(r.pass, 50) then fail("Can't do that") end
+  setSecret(db.users[r.user], "pass", r.pass) save()
+end
+function H.deluser(me, r, name)
+  admin(me)
+  if r.user == name then fail("Can't delete yourself") end
+  db.users[r.user or ""], db.mail[r.user or ""], db.unread[r.user or ""] = nil, nil, nil save()
+end
+function H.adddoor(me, r)
+  admin(me)
+  if not valid(r.door) or not tonumber(r.id) or not level(r.level) then fail("Bad door details") end
+  db.doors[r.door] = { id = tonumber(r.id), level = level(r.level),
+    dept = r.dept, airlock = r.airlock, secure = r.secure == true } save()
+end
+function H.deldoor(me, r)
+  admin(me)
+  db.doors[r.door or ""] = nil save()
+end
+
+function H.setpin(me, r)
+  if type(r.pin) ~= "string" or not r.pin:match("^%d+$") or #r.pin < 4 or #r.pin > 8 then fail("PIN must be 4-8 digits") end
+  setSecret(me, "pin", r.pin) save()
+end
+function H.setcard(me, r)
+  admin(me)
+  local u, card = db.users[r.user], tonumber(r.card)
+  if not u or (r.card and not card) then fail("Bad user or card ID") end
+  if card then
+    for _, other in pairs(db.users) do if other.card == card then other.card = nil end end
+  end
+  u.card = card save()
+end
+function H.lockdown(me) admin(me) db.lockdown = not db.lockdown save() end
+function H.log(me) admin(me) return { list = db.log } end
+local logged = { setbreach = true, setscreen = true, write = true, delete = true, passwd = true, setpin = true, adduser = true,
+  setpass = true, setlevel = true, deluser = true, adddoor = true, deldoor = true, lockdown = true, setcard = true, announce = true, setdept = true, addpass = true, move = true, lockuser = true, setsign = true }
+
+local sessions, fails = {}, {}
+local online_signs = {}
+function H.signs(me)
+  admin(me)
+  local ids, list = {}, {}
+  for id in pairs(db.signs) do ids[id] = true end
+  for id in pairs(online_signs) do ids[id] = true end
+  for id in pairs(ids) do list[#list + 1] = { id = id, kind = db.signs[id] and db.signs[id].kind or "not set up" } end
+  table.sort(list, function(a, b) return a.id < b.id end)
+  return { list = list }
+end
+function H.screens(me)
+  admin(me)
+  local list = {}
+  for id, t in pairs(screens_seen) do
+    if os.epoch("utc") - t < 15000 then list[#list + 1] = { id = id, cfg = db.screens[id] } end
+  end
+  table.sort(list, function(a, b) return a.id < b.id end)
+  return { list = list }
+end
+function H.setscreen(me, r)
+  admin(me)
+  if not tonumber(r.id) or type(r.cfg) ~= "table" then fail("Bad monitor") end
+  db.screens[tonumber(r.id)] = r.cfg
+  save()
+end
+function H.setbreach(me, r)
+  admin(me)
+  if not tonumber(r.card) then fail("Enter the disk number") end
+  db.breachDisk = tonumber(r.card)
+  save()
+end
+function H.setsign(me, r)
+  admin(me)
+  if not tonumber(r.id) or (r.sign and type(r.sign) ~= "table") then fail("Bad sign") end
+  db.signs[tonumber(r.id)] = r.sign
+  save()
+end
+
+local function handle(id, r)
+  local now = os.epoch("utc")
+  if db.breach and r.a ~= "ping" and r.a ~= "monitor" and r.a ~= "sign" then fail("SYSTEM BREACH") end
+  if r.a == "ping" then door_seen[id] = now return {} end
+  if r.a == "sign" then
+    online_signs[id] = true
+    local news = {}
+    for i = math.max(1, #db.news - 2), #db.news do news[#news + 1] = db.news[i] end
+    return { breach = db.breach, sign = db.signs[id], lockdown = db.lockdown, news = news }
+  end
+  if r.a == "monitor" then local online, visitors, news = 0, 0, {}
+    for _, s in pairs(sessions) do if now - (s.ping or 0) < 15000 then online = online + 1 end end
+    for _, p in pairs(db.passes) do if p.expires > now then visitors = visitors + 1 end end
+    for i = math.max(1, #db.news - 2), #db.news do news[#news + 1] = db.news[i] end
+    local failed = db.failed and db.failed.day == os.date("%x") and db.failed.n or 0
+    screens_seen[id] = now
+    local doors = {}
+    for n, d in pairs(db.doors) do
+      local state = now - (door_seen[d.id] or 0) > 15000 and "Offline" or now - (opened[n] or 0) < 3500 and "Open" or "Closed"
+      doors[#doors + 1] = { name = n, state = state }
+    end
+    table.sort(doors, function(a, b) return a.name < b.name end)
+    return { breach = db.breach, doors = doors, cfg = db.screens[id], lockdown = db.lockdown, recent = db.recent, news = news, online = online, visitors = visitors, failed = failed }
+  end
+  if r.a == "login" or r.a == "keypad" or r.a == "card" or r.a == "pin2" then
+    local door, doorName
+    if r.a == "login" then sessions[id] = nil
+    else
+      for n, d in pairs(db.doors) do if d.id == id then door, doorName = d, n end end
+      if not door then fail("Door not registered") end
+    end
+    local f = fails[id] or { n = 0, untilTime = 0 }
+    fails[id] = f
+    if now < f.untilTime then fail("Locked. Wait a minute.") end
+    local pendingUser = pending[id] and pending[id].user
+    local function bad(why)
+      f.n = f.n + 1
+      if not db.failed or db.failed.day ~= os.date("%x") then db.failed = { day = os.date("%x"), n = 0 } end
+      db.failed.n = db.failed.n + 1
+      if f.n >= 5 then f.n, f.untilTime = 0, now + 60000 end
+      local method = ({ login = "login", keypad = "PIN", pin2 = "card+PIN", card = "card" })[r.a]
+      local who = r.a == "card" and "card #" .. tostring(r.card) or tostring(r.user or (pendingUser or "unknown")):sub(1, 24)
+      event("FAILED " .. method .. " at " .. (doorName or "terminal #" .. id) .. ": " .. who .. " (" .. why .. ")")
+      fail("Not accepted")
+    end
+    local name, u = r.user, db.users[r.user]
+    if r.a == "card" then
+      name, u = nil, nil
+      for n, x in pairs(db.users) do if x.card and x.card == r.card then name, u = n, x end end
+      if not u then
+        local p = db.passes[r.card]
+        if not p or p.expires < now or door.secure then bad((not p and "unknown card") or (p.expires < now and "pass expired") or "visitors not allowed") end
+        enter(p, doorName, door, "visitor " .. p.name)
+        return { ok = true }
+      end
+      if door.secure then pending[id] = { user = name, time = now } return { needpin = true } end
+    elseif r.a == "pin2" then
+      local p = pending[id]
+      pending[id] = nil
+      name = p and now - p.time < 20000 and p.user
+      u = db.users[name or ""]
+      if not check(u, "pin", r.pin) then bad(name and "wrong PIN" or "timed out") end
+    elseif r.a == "keypad" then
+      if door.secure then bad("card required") end
+      if not check(u, "pin", r.pin) then bad(u and "wrong PIN" or "no such user") end
+    elseif not check(u, "pass", r.pass) then bad(u and "wrong password" or "no such user") end
+    fails[id] = nil
+    if u and (u.lockedUntil or 0) > now then event("LOCKED OUT user " .. name .. " at " .. (doorName or "terminal #" .. id)) fail("Account locked") end
+    if door then enter(u, doorName, door, name) return { ok = true } end
+    sessions[id] = { name = name, seen = now }
+    log(name .. " login at #" .. id)
+    return {}
+  end
+  local s = sessions[id]
+  local me = s and db.users[s.name]
+  if not me or now - s.seen > TIMEOUT or (me.lockedUntil or 0) > now then sessions[id] = nil fail("expired") end
+  s.ping = now
+  if not r.poll then s.seen = now end
+  if r.a == "logout" then sessions[id] = nil return {} end
+  if not H[r.a] then fail("Unknown request") end
+  r.who = s.name
+  if s.name ~= db.owner then
+    local guarded = { adduser = true, setpass = true, setlevel = true, deluser = true, setcard = true, lockuser = true, setdept = true }
+    local target = db.users[r.user or ""]
+    local protected = r.a == "setbreach"
+      or (guarded[r.a] and ((target and (target.level == 5 or r.user == db.owner))
+        or ((r.a == "adduser" or r.a == "setlevel") and tonumber(r.level) == 5)))
+    if r.a == "setcard" and tonumber(r.card) then -- can't take a level 5's card
+      for n, u in pairs(db.users) do
+        if u.card == tonumber(r.card) and u.level == 5 and n ~= r.user then protected = true end
+      end
+    end
+    if protected then fail("RP manager only") end
+  end
+  local res = H[r.a](me, r, s.name) or {}
+  local target = tostring(r.doc or r.door or r.user or "")
+  local words = { write = "saved document", delete = "deleted document", passwd = "changed own password",
+    setpin = "changed own PIN", adduser = "added user", setpass = "reset password of", setlevel = "changed level of",
+    deluser = "deleted user", adddoor = "saved door", deldoor = "removed door", setcard = "changed card of",
+    setdept = "changed department of", addpass = "issued visitor pass", announce = "posted announcement",
+    move = "moved document", addlist = "added list item", setsign = "changed a sign", setscreen = "changed a monitor", setbreach = "changed the breach disk" }
+  if r.a == "lockuser" then
+    local mins = tonumber(r.minutes)
+    event(s.name .. (mins > 0 and " locked user " .. r.user .. " for " .. mins .. " min" or " unlocked user " .. r.user))
+  elseif r.a == "lockdown" then event(s.name .. (db.lockdown and " started lockdown" or " ended lockdown"))
+  elseif logged[r.a] then log(s.name .. " " .. words[r.a] .. " " .. target)
+  elseif r.a == "read" and db.docs[r.doc].level >= 3 then log(s.name .. " read " .. target) end
+  return res
+end
+
+local function console()
+  local w, h = term.getSize()
+  local function row(y, text, bg, fg)
+    term.setCursorPos(1, y)
+    term.setBackgroundColor(bg or colors.black)
+    term.setTextColor(fg or colors.white)
+    term.write((" " .. text .. (" "):rep(w)):sub(1, w))
+  end
+  term.setBackgroundColor(colors.black)
+  term.clear()
+  local users, online = 0, 0
+  for _ in pairs(db.users) do users = users + 1 end
+  for _, s in pairs(sessions) do if os.epoch("utc") - (s.ping or 0) < 15000 then online = online + 1 end end
+  row(1, "CustOS SERVER", colors.blue)
+  row(2, "The Custos Institute", colors.blue)
+  row(4, "Server ID: " .. os.getComputerID())
+  row(5, "Users: " .. users .. "   Online: " .. online)
+  row(6, db.lockdown and "LOCKDOWN ACTIVE" or "Status: normal", db.lockdown and colors.red or colors.green)
+  row(8, "Recent activity", colors.gray)
+  for i = 0, h - 9 do
+    local entry = db.log[#db.log - i]
+    if entry then row(9 + i, entry, colors.black, colors.lightGray) end
+  end
+end
+while not db.users[db.owner or ""] do -- one-time step for existing setups
+  print("Which account is the RP manager?")
+  write("Username: ")
+  local name = read():lower()
+  write("Password: ")
+  local u = db.users[name]
+  if check(u, "pass", read("*")) and u.level == 5 then
+    db.owner = name
+    log(name .. " set as RP manager")
+  else print("Needs a correct level 5 login.") end
+end
+
+local known, count, side, typed, note, frame = {}, nil, nil, "", "", 0
+local function push() -- tell doors and terminals what is happening
+  local isDoor = {}
+  for _, d in pairs(db.doors) do
+    isDoor[d.id] = true
+    net.send(d.id, { a = db.breach and "breach" or "restore" }, "custos_door")
+  end
+  for id in pairs(known) do
+    if not isDoor[id] then net.send(id, { n = -1, breach = db.breach == true }, "custos") end
+  end
+end
+local junk = { "bypassing firewall...", "dumping clearance table", "override: ALL DOORS", "root access granted",
+  "deleting safeguards", "0xDEADBEEF injected", "CustOS kernel panic" }
+local function screen()
+  if db.breach then
+    term.setBackgroundColor(colors.black)
+    term.setTextColor(frame % 2 == 0 and colors.lime or colors.red)
+    term.clear()
+    for y = 1, 14 do
+      term.setCursorPos(math.random(1, 12), y)
+      term.write("> " .. junk[math.random(#junk)] .. " " .. math.random(1000, 9999))
+    end
+    term.setTextColor(colors.white)
+    term.setCursorPos(1, 17)
+    term.write("Admin password to restore: " .. ("*"):rep(#typed))
+  else
+    console()
+    term.setBackgroundColor(colors.black)
+    term.setCursorPos(2, 3)
+    term.setTextColor(count and colors.red or colors.yellow)
+    term.write(count and ("UNKNOWN CODE! " .. count .. "s - EJECT TO ABORT") or note)
+  end
+end
+local timer = os.startTimer(0)
+while true do
+  local e, a, b, c = os.pullEvent()
+  if e == "rednet_message" and c == PROTOCOL then
+    local r = net.open(a, b, PROTOCOL)
+    if type(r) == "table" then
+      known[a] = true
+      local ok, res = pcall(handle, a, r)
+      if not ok then res = { err = tostring(res) } end
+      res.n = r.n
+      net.send(a, res, PROTOCOL)
+    end
+  elseif e == "disk" and disk.getID(a) then
+    note = "Disk #" .. disk.getID(a) .. " inserted"
+    if disk.getID(a) == db.breachDisk and not db.breach then count, side = 10, a end
+  elseif e == "disk_eject" and a == side and count then
+    count, note = nil, "Intrusion aborted"
+    log("Breach aborted: disk removed")
+  elseif db.breach and e == "char" then typed = typed .. a
+  elseif db.breach and e == "key" and a == keys.backspace then typed = typed:sub(1, -2)
+  elseif db.breach and e == "key" and a == keys.enter then
+    for name, u in pairs(db.users) do
+      if db.breach and u.level == 5 and check(u, "pass", typed) then
+        db.breach = false
+        event("Breach ended by " .. name)
+        push()
+      end
+    end
+    typed = ""
+  elseif e == "timer" and a == timer then
+    frame = frame + 1
+    if count then
+      count = count - 1
+      if count <= 0 then
+        count, db.breach = nil, true
+        event("SECURITY BREACH started")
+      end
+    end
+    if db.breach then push() end
+    screen()
+    timer = os.startTimer(1)
+  end
+end
+]==]
+files["custos_client"] = [==[
+-- CustOS terminal (advanced computer)
+local net = require("custos_net")
+local SERVER_ID = 0
+peripheral.find("modem", rednet.open)
+local W, H = term.getSize()
+local win = window.create(term.current(), 1, 1, W, H)
+term.redirect(win)
+local T
+local function theme()
+  local dark = settings.get("custos.dark", true)
+  win.setPaletteColor(colors.blue, 0x0078D7)
+  win.setPaletteColor(colors.black, 0x1B1B1F)
+  win.setPaletteColor(colors.gray, 0x35353C)
+  T = dark and { bg = colors.black, fg = colors.white, alt = colors.gray, dim = colors.lightGray }
+    or { bg = colors.white, fg = colors.black, alt = colors.lightGray, dim = colors.gray }
+end
+theme()
+
+local seq, me, last, pinged, locked, toast = 0, nil, os.clock(), os.clock(), false, nil
+local status, pollTimer = { level = 0, unread = 0 }, nil
+
+local function call(req)
+  pollTimer = nil -- this wait swallows timers, so start a new one after
+  seq = seq + 1
+  req.n = seq
+  net.send(SERVER_ID, req, "custos")
+  local timer = os.startTimer(5)
+  while true do
+    local e, a, m, p = os.pullEvent()
+    local b = e == "rednet_message" and a == SERVER_ID and p == "custos" and net.open(a, m, p)
+    if b and b.n == req.n then
+      if b.err == "expired" then error("expired", 0) end
+      if b.err then return nil, b.err end
+      return b
+    elseif e == "timer" and a == timer then return nil, "Server offline" end
+  end
+end
+
+local function at(x, y, s, fg, bg)
+  term.setCursorPos(x, y)
+  term.setTextColor(fg or T.fg)
+  term.setBackgroundColor(bg or T.bg)
+  term.write(s)
+end
+local function bar(y, s, bg, fg) at(1, y, (" " .. s .. (" "):rep(W)):sub(1, W), fg or colors.white, bg) end
+local function begin(bg)
+  win.setVisible(false)
+  term.setCursorBlink(false)
+  term.setBackgroundColor(bg or T.bg)
+  term.clear()
+end
+local function flush()
+  if toast and os.clock() < toast.till then
+    local s = " " .. toast.text:sub(1, W - 4) .. " "
+    local x, y = term.getCursorPos()
+    local fg = term.getTextColor()
+    at(W - #s + 1, 2, s, colors.black, colors.yellow)
+    term.setCursorPos(x, y)
+    term.setTextColor(fg)
+  end
+  win.setVisible(true)
+end
+-- Title bar plus a row of buttons along the bottom
+local function frame(title, buttons)
+  begin()
+  bar(1, title, colors.blue)
+  local spots, x = {}, 1
+  if buttons then bar(H, "", T.alt) end
+  for _, name in ipairs(buttons or {}) do
+    local label = " " .. name .. " "
+    at(x, H, label, colors.white, (name == "Delete" or name == "Cancel") and colors.red or colors.blue)
+    spots[#spots + 1] = { x, x + #label - 1, name }
+    x = x + #label + 1
+  end
+  return spots
+end
+local function hit(spots, x, y)
+  if y == H then
+    for _, s in ipairs(spots) do if x >= s[1] and x <= s[2] then return s[3] end end
+  end
+end
+
+local wait, input
+
+local function breached()
+  local seen, timer = os.clock(), os.startTimer(0)
+  while true do
+    local e, a, m, p = os.pullEvent()
+    if e == "rednet_message" and a == SERVER_ID and p == "custos" then
+      local b = net.open(a, m, p)
+      if b and b.breach == true then seen = os.clock()
+      elseif b and b.breach == false then os.reboot() end
+    elseif e == "timer" and a == timer then
+      if os.clock() - seen > 10 then os.reboot() end
+      local w, h = term.getSize()
+      term.setBackgroundColor(math.random(3) == 1 and colors.red or colors.black)
+      term.clear()
+      term.setTextColor(colors.lime)
+      for _ = 1, 25 do
+        term.setCursorPos(math.random(w), math.random(h))
+        term.write(string.char(math.random(33, 126)))
+      end
+      term.setCursorPos(math.floor(w / 2) - 9, math.floor(h / 2))
+      term.setTextColor(colors.white)
+      term.write(" SYSTEM COMPROMISED ")
+      if term.current().setVisible then term.current().setVisible(true) end
+      timer = os.startTimer(0.3)
+    end
+  end
+end
+
+-- Every screen gets its events here: handles notifications and the auto lock
+function wait()
+  while true do
+    if not pollTimer then pollTimer = os.startTimer(3) end
+    local ev = { os.pullEvent() }
+    local e = ev[1]
+    if e == "timer" and ev[2] == pollTimer then
+      pollTimer = nil
+      if me then net.send(SERVER_ID, { a = "status", poll = true, n = 0 }, "custos") end
+      if me and not locked and os.clock() - last > 60 then
+        locked = true
+        local tries = 0
+        while true do
+          local p = input("Locked - password for " .. me, true)
+          if p then
+            if call({ a = "unlock", pass = p }) then break end
+            tries = tries + 1
+          end
+          if not p or tries >= 5 then locked = false error("expired", 0) end
+        end
+        locked, last = false, os.clock()
+        return "tick"
+      end
+    elseif e == "rednet_message" and ev[2] == SERVER_ID and ev[4] == "custos" then
+      local b = net.open(ev[2], ev[3], ev[4])
+      if b and b.breach then breached() end
+      if me and b and b.err == "expired" then error("expired", 0) end
+      if b and b.n == 0 and not b.err then
+        local text
+        if b.unread > status.unread then text = "New message!"
+        elseif b.news and b.news ~= status.news and status.level > 0 then text = "News: " .. b.news end
+        if text then toast = { text = text, till = os.clock() + 6 } end
+        status = b
+        return "tick"
+      end
+    else
+      if e == "char" or e == "key" or e == "paste" or e == "mouse_click" or e == "mouse_scroll" then
+        last = os.clock()
+        if me and not locked and last - pinged > 60 then
+          pinged = last
+          net.send(SERVER_ID, { a = "status", n = 0 }, "custos")
+        end
+      end
+      return table.unpack(ev)
+    end
+  end
+end
+
+function input(label, secret, default)
+  local s = default or ""
+  while true do
+    local spots = frame(label, { "OK", "Cancel" })
+    at(3, 5, (" "):rep(W - 4), T.fg, T.alt)
+    local shown = (secret and ("*"):rep(#s) or s):sub(-(W - 7))
+    at(4, 5, shown, T.fg, T.alt)
+    if not me then
+      at(math.floor((W - 6) / 2) + 1, 10, "CustOS", colors.blue)
+      at(math.floor((W - 20) / 2) + 1, 11, "The Custos Institute", T.dim)
+      term.setCursorPos(4 + #shown, 5)
+      term.setTextColor(T.fg)
+    end
+    term.setCursorBlink(true)
+    flush()
+    local e, a, x, y = wait()
+    if e == "char" or e == "paste" then s = s .. a
+    elseif e == "key" and a == keys.backspace then s = s:sub(1, -2)
+    elseif (e == "key" and a == keys.enter) or (e == "mouse_click" and hit(spots, x, y) == "OK") then
+      if s ~= "" then return s end
+    elseif e == "mouse_click" and hit(spots, x, y) == "Cancel" then return nil end
+  end
+end
+
+local function notice(text, good)
+  bar(H - 1, text, good and colors.green or colors.red)
+  sleep(1.2)
+  pollTimer = nil
+end
+local function send(req, done)
+  local res, err = call(req)
+  if not res then notice(err) elseif done then notice(done, true) end
+  return res
+end
+
+-- Scrollable list. build() returns { {label, value}, ... }
+local function pick(title, build, buttons, empty)
+  local scroll, items = 0, build()
+  local all = { "Back" }
+  for _, b in ipairs(buttons or {}) do all[#all + 1] = b end
+  while true do
+    scroll = math.max(0, math.min(scroll, #items - (H - 3)))
+    local spots = frame(title, all)
+    if #items == 0 then at(3, 4, empty or "Nothing here yet", T.dim) end
+    for row = 1, H - 3 do
+      local item = items[row + scroll]
+      if item then bar(row + 2, item[1], row % 2 == 0 and T.alt or T.bg, T.fg) end
+    end
+    flush()
+    local e, a, x, y = wait()
+    if e == "mouse_click" then
+      local b = hit(spots, x, y)
+      if b == "Back" then return nil end
+      if b then return nil, b end
+      local item = y > 2 and y < H and items[y - 2 + scroll]
+      if item then return item[2] end
+    elseif e == "mouse_scroll" then scroll = scroll + a
+    elseif e == "tick" then items = build() end
+  end
+end
+local function get(req) req.poll = true local r = call(req) return r and r.list or {} end
+
+-- Pick from a server list; kind lets the user add new entries
+local function choose(title, values, kind, none)
+  while true do
+    local v, b = pick(title, function()
+      local items = {}
+      if none then items[1] = { none, false } end
+      local list = type(values) == "table" and values or (call({ a = "lists", poll = true }) or {})[values] or {}
+      for _, s in ipairs(list) do items[#items + 1] = { s, s } end
+      return items
+    end, kind and { "Add new" })
+    if b then
+      local new = input("New name (no spaces)")
+      if new and send({ a = "addlist", kind = values, item = new:lower() }) then return new:lower() end
+    else return v end
+  end
+end
+local LEVELS = { "1", "2", "3", "4", "5" }
+
+-- Viewer (readonly) and editor
+local function editor(title, str, readonly, buttons)
+  local lines = {}
+  for line in (str .. "\n"):gmatch("(.-)\n") do
+    while readonly and #line > W - 2 do
+      local cut = line:sub(1, W - 2):match(".*() ") or W - 2
+      lines[#lines + 1], line = line:sub(1, cut), line:sub(cut + 1)
+    end
+    lines[#lines + 1] = line
+  end
+  local cx, cy, top, rows = 1, 1, 0, H - 3
+  while true do
+    local spots = frame(title, buttons)
+    local left = math.max(0, cx - W + 2)
+    for r = 1, rows do at(2, r + 2, (lines[r + top] or ""):sub(left + 1, left + W - 2)) end
+    if not readonly then
+      term.setCursorPos(cx - left + 1, cy - top + 2)
+      term.setTextColor(T.fg)
+      term.setCursorBlink(cy > top and cy <= top + rows)
+    end
+    flush()
+    local e, a, x, y = wait()
+    local l = lines[cy]
+    if e == "mouse_click" then
+      local b = hit(spots, x, y)
+      if b then return b, table.concat(lines, "\n") end
+      if y > 2 and y < H then cy = math.min(#lines, top + y - 2) cx = math.max(1, math.min(x - 1 + left, #lines[cy] + 1)) end
+    elseif e == "mouse_scroll" then top = math.max(0, math.min(top + a, #lines - rows))
+    elseif not readonly and (e == "char" or e == "paste") then
+      lines[cy], cx = l:sub(1, cx - 1) .. a .. l:sub(cx), cx + #a
+    elseif not readonly and e == "key" then
+      if a == keys.left then cx = math.max(1, cx - 1)
+      elseif a == keys.right then cx = cx + 1
+      elseif a == keys.up then cy = math.max(1, cy - 1)
+      elseif a == keys.down then cy = math.min(#lines, cy + 1)
+      elseif a == keys.enter then
+        lines[cy] = l:sub(1, cx - 1)
+        table.insert(lines, cy + 1, l:sub(cx))
+        cy, cx = cy + 1, 1
+      elseif a == keys.backspace and cx > 1 then
+        lines[cy], cx = l:sub(1, cx - 2) .. l:sub(cx), cx - 1
+      elseif a == keys.backspace and cy > 1 then
+        cx = #lines[cy - 1] + 1
+        lines[cy - 1] = lines[cy - 1] .. table.remove(lines, cy)
+        cy = cy - 1
+      end
+      cx = math.min(cx, #lines[cy] + 1)
+      if cy <= top then top = cy - 1 elseif cy > top + rows then top = cy - rows end
+    end
+  end
+end
+
+local function compose(to, subject)
+  to = to or choose("Send to", "users")
+  subject = to and input("Subject", false, subject)
+  local body = ""
+  while subject do
+    local b
+    b, body = editor("To " .. to .. ": " .. subject, body, false, { "Send", "Cancel" })
+    if b == "Cancel" or send({ a = "send", to = to, subject = subject, text = body }, "Sent") then return end
+  end
+end
+local function messages()
+  while true do
+    local m, b = pick("Inbox", function()
+      local items, box = {}, get({ a = "inbox" })
+      for i = #box, 1, -1 do
+        local v = box[i]
+        items[#items + 1] = { (v.read and "  " or "* ") .. v.from .. " - " .. v.subject, v }
+      end
+      return items
+    end, { "Compose" }, "Your inbox is empty")
+    if b then compose()
+    elseif not m then return
+    else
+      call({ a = "readmail", id = m.id })
+      local act = editor(m.subject, "From: " .. m.from .. "\nSent: " .. m.time .. "\n\n" .. m.body, true, { "Back", "Reply", "Delete" })
+      if act == "Reply" then compose(m.from, "Re: " .. m.subject:gsub("^Re: ", ""))
+      elseif act == "Delete" then send({ a = "delmail", id = m.id }) end
+    end
+  end
+end
+
+local function printDoc(title, str)
+  local p = peripheral.find("printer")
+  if not p or not p.newPage() then return notice("Printer needs paper and ink") end
+  p.setPageTitle(title)
+  local y = 1
+  for line in (str .. "\n"):gmatch("(.-)\n") do
+    repeat
+      local _, ph = p.getPageSize()
+      if y > ph then
+        p.endPage()
+        if not p.newPage() then return notice("Out of paper or ink") end
+        y = 1
+      end
+      p.setCursorPos(1, y)
+      p.write(line:sub(1, 25))
+      line, y = line:sub(26), y + 1
+    until line == ""
+  end
+  p.endPage()
+  notice("Printed", true)
+end
+
+local function write_doc(name, text, new)
+  while true do
+    local b
+    b, text = editor("Editing " .. name, text, false, { "Save", "Cancel" })
+    if b == "Cancel" then return end
+    local req = { a = "write", doc = name, text = text }
+    if new then req.level, req.dept, req.folder, req.new = new.level, new.dept, new.folder, true end
+    if send(req, "Saved") then return end
+  end
+end
+local function openDoc(name)
+  local d = send({ a = "read", doc = name })
+  if not d then return end
+  local buttons = { "Back", "Edit", "Print", "Move" }
+  if d.canDelete then buttons[5] = "Delete" end
+  local b = editor(name, d.text, true, buttons)
+  if b == "Edit" then write_doc(name, d.text)
+  elseif b == "Print" then printDoc(name, d.text)
+  elseif b == "Move" then
+    local f = choose("Move to folder", "folders", true, "(no folder)")
+    if f ~= nil then send({ a = "move", doc = name, folder = f or nil }, "Moved") end
+  elseif b == "Delete" and choose("Delete " .. name .. "?", { "Yes, delete" }) then send({ a = "delete", doc = name }) end
+end
+local function docList(title, req, keep)
+  while true do
+    local n = pick(title, function()
+      local items, list = {}, get({ a = "docs", q = req })
+      table.sort(list, function(x, y) return x.name < y.name end)
+      for _, d in ipairs(list) do
+        if not keep or d.folder == keep.folder then
+          items[#items + 1] = { "[L" .. d.level .. "] " .. d.name .. (d.folder and "  /" .. d.folder or ""), d.name }
+        end
+      end
+      return items
+    end, nil, "No documents found")
+    if not n then return end
+    openDoc(n)
+  end
+end
+local function documents()
+  while true do
+    local f, b = pick("Documents", function()
+      local items = { { "All documents", true }, { "Unfiled", false } }
+      for _, s in ipairs((call({ a = "lists", poll = true }) or {}).folders or {}) do items[#items + 1] = { "> " .. s, s } end
+      return items
+    end, { "New", "Search" })
+    if b == "Search" then
+      local q = input("Search names and text")
+      if q then docList("Results: " .. q, q) end
+    elseif b == "New" then
+      local name = input("Document name (no spaces)")
+      local level = name and choose("Clearance level", LEVELS)
+      if level then
+        local dept = choose("Department", "depts", status.level == 5, "(everyone)")
+        local folder = choose("Folder", "folders", true, "(no folder)")
+        write_doc(name:lower(), "", { level = level, dept = dept or nil, folder = folder or nil })
+      end
+    elseif f == nil then return
+    elseif f == true then docList("All documents")
+    else docList(f or "Unfiled", nil, { folder = f or nil }) end
+  end
+end
+
+local function doors()
+  local admin = status.level == 5
+  while true do
+    local d, b = pick("Doors - tap to open", function()
+      local items = {}
+      for _, v in ipairs(get({ a = "doors" })) do items[#items + 1] = { "[L" .. v.level .. "] " .. v.name, v.name } end
+      return items
+    end, admin and { "Add door", "Remove" })
+    if b == "Add door" then
+      local n = input("Door name")
+      local id = n and input("Door computer ID")
+      local l = id and choose("Clearance level", LEVELS)
+      if l then
+        local dept = choose("Department", "depts", true, "(everyone)")
+        local lock = choose("Airlock group", "airlocks", true, "(none)")
+        local secure = choose("Entry method", { "Card or PIN", "Card AND PIN" }) == "Card AND PIN"
+        send({ a = "adddoor", door = n:lower(), id = id, level = l, dept = dept or nil, airlock = lock or nil, secure = secure }, "Door saved")
+      end
+    elseif b then
+      local names = {}
+      for _, v in ipairs(get({ a = "doors" })) do names[#names + 1] = v.name end
+      local n = choose("Remove which door?", names)
+      if n then send({ a = "deldoor", door = n }, "Removed") end
+    elseif d then send({ a = "open", door = d }, "Open signal sent")
+    else return end
+  end
+end
+
+local function users()
+  while true do
+    local u, b = pick("Users - tap to manage", function()
+      local items = {}
+      for _, v in ipairs(get({ a = "users" })) do items[#items + 1] = { "[L" .. v.level .. "] " .. v.name .. (v.locked and "  (LOCKED)" or ""), v.name } end
+      return items
+    end, { "Add user", "Visitor" })
+    if b == "Add user" then
+      local n = input("New username")
+      local l = n and choose("Clearance level", LEVELS)
+      local p = l and input("Their password", true)
+      if p then send({ a = "adduser", user = n:lower(), level = l, pass = p }, "User added") end
+    elseif b then
+      local n = input("Visitor name")
+      local c = n and input("Card ID (shown on a door)")
+      local l = c and choose("Clearance level", { "1", "2", "3", "4" })
+      local m = l and input("Minutes until it expires")
+      if m then
+        local dept = choose("Department", "depts", true, "(none)")
+        send({ a = "addpass", name = n, card = c, level = l, minutes = m, dept = dept or nil }, "Pass issued")
+      end
+    elseif not u then return
+    else
+      local act = choose("Manage " .. u, { "Change level", "Set department", "Reset password", "Assign card", "Remove card", "Lock temporarily", "Unlock", "Delete user" })
+      local r, v = { user = u }, nil
+      if act == "Change level" then r.a, r.level = "setlevel", choose("Clearance level", LEVELS) v = r.level
+      elseif act == "Set department" then
+        local d = choose("Department", "depts", true, "(none)")
+        if d ~= nil then r.a, r.dept, v = "setdept", d or "none", true end
+      elseif act == "Reset password" then r.a, r.pass = "setpass", input("New password", true) v = r.pass
+      elseif act == "Assign card" then r.a, r.card = "setcard", input("Card ID (shown on a door)") v = r.card
+      elseif act == "Lock temporarily" then r.a, r.minutes = "lockuser", input("Lock for how many minutes?") v = r.minutes
+      elseif act == "Unlock" then r.a, r.minutes, v = "lockuser", 0, true
+      elseif act == "Remove card" then r.a, v = "setcard", true
+      elseif act == "Delete user" and choose("Delete " .. u .. "?", { "Yes, delete" }) then r.a, v = "deluser", true end
+      if v then send(r, "Done") end
+    end
+  end
+end
+
+local function reader(title, action, buttons)
+  while true do
+    local c, b = pick(title, function()
+      local items, list = {}, get({ a = action })
+      for i = #list, 1, -1 do items[#items + 1] = { list[i], list[i] } end
+      return items
+    end, buttons)
+    if b then
+      local t = input("Announcement")
+      if t then send({ a = "announce", text = t }, "Posted") end
+    elseif c then editor(title, c, true, { "Back" })
+    else return end
+  end
+end
+
+local function activity()
+  while true do
+    local kind = choose("Activity log", { "All", "Failed logins", "Doors", "User locks", "Admin changes" })
+    if not kind then return end
+    local function match(s)
+      local failed, door = s:find("FAILED"), s:find(" opened ") or s:find("DENIED") or s:find(" at ")
+      local lock = s:find("locked user") or s:find("LOCKED OUT")
+      if kind == "All" then return true
+      elseif kind == "Failed logins" then return failed
+      elseif kind == "Doors" then return door
+      elseif kind == "User locks" then return lock end
+      return not (failed or door or lock or s:find(" login "))
+    end
+    while true do
+      local c = pick(kind .. " (newest first)", function()
+        local items, list = {}, get({ a = "log" })
+        for i = #list, 1, -1 do
+          if match(list[i]) then items[#items + 1] = { list[i], list[i] } end
+        end
+        return items
+      end)
+      if not c then break end
+      editor("Log entry", c, true, { "Back" })
+    end
+  end
+end
+
+local function prefs()
+  while true do
+    local c = choose("Settings", { settings.get("custos.dark", true) and "Switch to light mode" or "Switch to dark mode", "Change password", "Set door PIN", status.owner and "Set breach disk" or nil })
+    if not c then return end
+    if c == "Set breach disk" then
+      local v = input("Disk number (shown on server screen)")
+      if v then send({ a = "setbreach", card = v }, "Breach disk set") end
+    elseif c:match("mode") then
+      settings.set("custos.dark", not settings.get("custos.dark", true))
+      settings.save()
+      theme()
+    else
+      local pass = c == "Change password"
+      local v = input(pass and "New password" or "New door PIN (4-8 digits)", true)
+      if v then send(pass and { a = "passwd", pass = v } or { a = "setpin", pin = v }, "Saved") end
+    end
+  end
+end
+
+local function signage()
+  local tints = { Blue = colors.blue, Green = colors.green, Red = colors.red, Purple = colors.purple, Grey = colors.gray }
+  while true do
+    local id = pick("Signs", function()
+      local items = {}
+      for _, v in ipairs(get({ a = "signs" })) do items[#items + 1] = { "Sign #" .. v.id .. "  (" .. v.kind .. ")", v.id } end
+      return items
+    end, nil, "No signs have connected yet")
+    if not id then return end
+    local kind = choose("Sign #" .. id, { "Room sign", "Wayfinding", "Notice board", "Welcome", "Scrolling name", "Clear sign" })
+    local s
+    if kind == "Room sign" then
+      local title = input("Room name")
+      local level = title and choose("Clearance level", LEVELS)
+      if level then
+        local dept = choose("Department", "depts", true, "(none)")
+        s = { kind = "room", title = title, level = level, dept = dept or nil }
+      end
+    elseif kind == "Wayfinding" then
+      local routes, arrows = {}, { Left = "<", Right = ">", Ahead = "^", Back = "v" }
+      repeat
+        local name = input("Destination " .. (#routes + 1))
+        local way = name and choose("Which way?", { "Left", "Right", "Ahead", "Back" })
+        if way then routes[#routes + 1] = { name = name, arrow = arrows[way] } end
+      until not way or #routes == 5 or choose("Add another?", { "Yes", "No, finish" }) ~= "Yes"
+      if #routes > 0 then s = { kind = "way", routes = routes } end
+    elseif kind == "Notice board" then
+      local title = input("Board title", false, "NOTICE BOARD")
+      if title then
+        local b, text = editor("Board text", "", false, { "Save", "Cancel" })
+        if b == "Save" then s = { kind = "notice", title = title, text = text:sub(1, 500) } end
+      end
+    elseif kind == "Welcome" then
+      local text = input("Greeting", false, "Please report to reception")
+      if text then s = { kind = "welcome", text = text } end
+    elseif kind == "Scrolling name" then s = { kind = "scroll" }
+    elseif kind == "Clear sign" then send({ a = "setsign", id = id }, "Cleared") end
+    if s then
+      local tint = choose("Colour", { "Blue", "Green", "Red", "Purple", "Grey" })
+      if tint then
+        s.color = tints[tint]
+        send({ a = "setsign", id = id, sign = s }, "Sign updated")
+      end
+    end
+  end
+end
+
+local function desktop()
+  status = call({ a = "status", poll = true }) or status
+  while true do
+    local admin = status.level == 5
+    local apps = {
+      { "Mail" .. (status.unread > 0 and " (" .. status.unread .. ")" or ""), messages, colors.blue },
+      { "Documents", documents, colors.green }, { "Doors", doors, colors.brown },
+      { "News", function() reader("News", "news", admin and { "Post" }) end, colors.purple },
+      { "Settings", prefs, colors.lightGray },
+    }
+    if admin then
+      apps[6] = { "Users", users, colors.cyan }
+      apps[7] = { "Activity", activity, colors.magenta }
+      apps[8] = { "Lockdown " .. (status.lockdown and "ON" or "off"), function()
+        if choose(status.lockdown and "End lockdown?" or "Start lockdown?", { "Yes" }) then send({ a = "lockdown" }) end
+      end, colors.red }
+      apps[9] = { "Signage", signage, colors.orange }
+    end
+    begin()
+    bar(1, "CustOS  |  " .. me, colors.blue)
+    for i, app in ipairs(apps) do
+      app.x, app.y = 2 + ((i - 1) % 3) * 17, 3 + math.floor((i - 1) / 3) * 4
+      for row = 0, 2 do at(app.x, app.y + row, (" "):rep(15), colors.white, app[3]) end
+      at(app.x + math.floor((15 - #app[1]) / 2), app.y + 1, app[1], colors.white, app[3])
+    end
+    if status.lockdown then at(2, H - 3, " FACILITY LOCKDOWN ", colors.white, colors.red) end
+    if status.news then at(2, H - 2, status.news:sub(1, W - 2), T.dim) end
+    bar(H, "", T.alt)
+    at(1, H, " Log out ", colors.white, colors.red)
+    at(W - 5, H, textutils.formatTime(os.time("local"), true), T.fg, T.alt)
+    flush()
+    local e, a, x, y = wait()
+    if e == "mouse_click" then
+      if y == H and x <= 9 then call({ a = "logout" }) return end
+      for _, app in ipairs(apps) do
+        if x >= app.x and x < app.x + 15 and y >= app.y and y < app.y + 3 then app[2]() status = call({ a = "status", poll = true }) or status break end
+      end
+    end
+  end
+end
+
+while true do
+  me, toast, status = nil, nil, { level = 0, unread = 0 }
+  local name = input("CustOS - Username")
+  local pass = name and input("CustOS - Password", true)
+  if pass and send({ a = "login", user = name:lower(), pass = pass }) then
+    me, last = name:lower(), os.clock()
+    local ok, err = pcall(desktop)
+    locked = false
+    if not ok and err ~= "expired" then term.setCursorPos(1, 3) printError(err) sleep(6) end
+  end
+end
+]==]
+files["custos_door"] = [==[
+-- CustOS door keypad: save as startup.lua on each DOOR computer (advanced)
+-- os.pullEvent = os.pullEventRaw
+local net = require("custos_net")
+local SERVER_ID = 0 -- your server's ID
+local SIDE = "back"
+peripheral.find("modem", rednet.open)
+redstone.setOutput(SIDE, false)
+
+local user, pin, stage, status = "", "", 1, ""
+local closing, idle
+local keypad = { "123", "456", "789", "<0>" } -- < clears, > enters
+
+local function draw()
+  term.setBackgroundColor(colors.black)
+  term.clear()
+  term.setTextColor(colors.white)
+  term.setCursorPos(2, 1) term.write("CustOS door #" .. os.getComputerID())
+  term.setCursorPos(2, 3) term.write("User: " .. user)
+  term.setCursorPos(2, 4) term.write(stage == 1 and "Type name, then Enter" or "PIN: " .. ("*"):rep(#pin))
+  for r, row in ipairs(keypad) do
+    for c = 1, 3 do
+      term.setCursorPos(c * 6 - 3, r * 2 + 4)
+      term.setBackgroundColor(colors.gray)
+      term.write("  " .. row:sub(c, c) .. "  ")
+    end
+  end
+  term.setBackgroundColor(colors.black)
+  term.setCursorPos(2, 14) term.write(status)
+end
+local function reset() user, pin, stage = "", "", 1 end
+local function open()
+  redstone.setOutput(SIDE, true)
+  closing, status = os.startTimer(3), "Door open"
+end
+local function press(k)
+  if k == "<" then reset()
+  elseif k == ">" then
+    if stage == 1 then stage = user ~= "" and 2 or 1
+    else
+      net.send(SERVER_ID, { a = stage == 3 and "pin2" or "keypad", user = user, pin = pin }, "custos")
+      status = "Checking..."
+      reset()
+    end
+  elseif stage >= 2 and #pin < 8 then pin = pin .. k end
+end
+
+local beat = os.startTimer(0)
+while true do
+  draw()
+  local e, a, x, y = os.pullEvent()
+  if e == "timer" and a == beat then
+    net.send(SERVER_ID, { a = "ping" }, "custos")
+    beat = os.startTimer(5)
+  elseif e == "disk" and disk.getID(a) then
+    local card = disk.getID(a)
+    net.send(SERVER_ID, { a = "card", card = card }, "custos")
+    status = "Card #" .. card
+    disk.eject(a)
+  elseif e == "char" then
+    if stage == 1 then user = (user .. a:lower()):sub(1, 24)
+    elseif a:match("%d") then press(a) end
+  elseif e == "key" and a == keys.enter then press(">")
+  elseif e == "key" and a == keys.backspace then
+    if stage == 1 then user = user:sub(1, -2) else pin = pin:sub(1, -2) end
+  elseif e == "mouse_click" then
+    local r, c = (y - 4) / 2, math.floor((x + 3) / 6)
+    if keypad[r] and c >= 1 and c <= 3 then press(keypad[r]:sub(c, c)) end
+  elseif e == "rednet_message" and a == SERVER_ID then
+    local m = net.open(a, x, y)
+    if m and m.a == "breach" then
+      redstone.setOutput(SIDE, true)
+      closing, status = nil, "!! BREACH - DOOR OPEN !!"
+    elseif m and m.a == "restore" then
+      redstone.setOutput(SIDE, false)
+      reset() status = ""
+    elseif m and m.needpin then reset() stage, status = 3, "Card OK. Enter PIN"
+    elseif m and (m.a == "open" or m.ok) then open()
+    elseif m and m.err then status = status:match("^Card #%d+") and status:match("^Card #%d+") .. ": " .. m.err or m.err end
+  elseif e == "timer" and a == closing then
+    redstone.setOutput(SIDE, false)
+    status = ""
+  elseif e == "timer" and a == idle then reset() status = "" end
+  if e == "char" or e == "key" or e == "mouse_click" then idle = os.startTimer(20) end
+end
+]==]
+files["custos_monitor"] = [==[
+-- CustOS control room monitor: computer with a modem and an advanced monitor
+local net = require("custos_net")
+local SERVER_ID = 0
+peripheral.find("modem", rednet.open)
+local mon = assert(peripheral.find("monitor"), "No monitor attached")
+
+local data, heard, cfg, offset, ticks = nil, 0, {}, 0, 0
+local screen, w, h
+local function fit()
+  if cfg.scale then mon.setTextScale(cfg.scale)
+  else
+    for s = 5, 0.5, -0.5 do
+      mon.setTextScale(s)
+      local x, y = mon.getSize()
+      if x >= 36 and y >= 14 then break end
+    end
+  end
+  w, h = mon.getSize()
+  screen = window.create(mon, 1, 1, w, h)
+end
+
+local function put(x, y, s, fg, bg)
+  screen.setCursorPos(x, y)
+  screen.setTextColor(fg or colors.white)
+  screen.setBackgroundColor(bg or colors.black)
+  screen.write(s)
+end
+local function centre(y, s, fg, bg)
+  put(1, y, (" "):rep(w), fg, bg)
+  put(math.max(1, math.floor((w - #s) / 2) + 1), y, s, fg, bg)
+end
+
+local tints = { Open = colors.lime, Closed = colors.lightGray, Offline = colors.red }
+local function draw()
+  screen.setVisible(false)
+  screen.setBackgroundColor(colors.black)
+  screen.clear()
+  if not data or os.clock() - heard > 12 then
+    centre(math.ceil(h / 2), "SERVER OFFLINE", colors.white, colors.gray)
+  elseif data.breach then
+    local bg = ticks % 2 == 0 and colors.red or colors.black
+    for y = 1, h do centre(y, "", colors.white, bg) end
+    local mid = math.ceil(h / 2)
+    centre(mid - 1, "!! SECURITY BREACH !!", colors.yellow, bg)
+    centre(mid + 1, "ALL DOORS OPEN", colors.white, bg)
+  elseif data.lockdown then
+    local bg = ticks % 4 < 2 and colors.red or colors.black
+    for y = 1, h do centre(y, "", colors.white, bg) end
+    local mid = math.ceil(h / 2)
+    centre(mid - 2, "! WARNING !", colors.yellow, bg)
+    centre(mid, "FACILITY LOCKDOWN", colors.white, bg)
+    centre(mid + 2, "Level 5 only", colors.white, bg)
+  else
+    local view, page = cfg.view or "overview", cfg.page or 1
+    if view == "auto" then
+      local turn = math.floor(os.clock() / 10)
+      view, page = ({ "overview", "doors", "activity" })[turn % 3 + 1], math.floor(turn / 3) + 1
+    end
+    for y = 1, 3 do centre(y, "", colors.white, colors.blue) end
+    centre(2, "THE CUSTOS INSTITUTE", colors.white, colors.blue)
+    centre(4, textutils.formatTime(os.time("local"), true) .. "  " .. view:upper(), colors.yellow)
+    local rows = math.max(1, h - 6)
+    if view == "doors" then
+      local pages = math.max(1, math.ceil(#data.doors / rows))
+      page = (page - 1) % pages + 1
+      for i = 1, rows do
+        local d = data.doors[(page - 1) * rows + i]
+        if d then
+          put(2, 5 + i, d.name:sub(1, w - 10))
+          put(w - #d.state, 5 + i, d.state, tints[d.state])
+        end
+      end
+      if #data.doors == 0 then centre(7, "No doors added") end
+      if pages > 1 then centre(h - 1, "Page " .. page .. "/" .. pages, colors.gray) end
+    elseif view == "activity" then
+      for i = 1, math.min(rows, #data.recent) do
+        put(2, 5 + i, data.recent[#data.recent - i + 1]:sub(1, w - 2), colors.lightGray)
+      end
+    else
+      local stats = { { "Logged in", data.online }, { "Visitors", data.visitors }, { "Failed today", data.failed } }
+      for i, s in ipairs(stats) do
+        if w >= 36 then
+          local cw = math.floor(w / 3)
+          local x = (i - 1) * cw + 2
+          for row, text in ipairs({ tostring(s[2]), s[1] }) do
+            local pad = math.max(0, math.floor((cw - 2 - #text) / 2))
+            put(x, 5 + row, ((" "):rep(pad) .. text .. (" "):rep(cw)):sub(1, cw - 1), colors.white, colors.gray)
+          end
+        else put(2, 5 + i, s[1] .. ": " .. s[2]) end
+      end
+      for i = 1, math.min(#data.recent, h - 10) do
+        put(2, 8 + i, data.recent[#data.recent - i + 1]:sub(1, w - 2), colors.lightGray)
+      end
+    end
+    local news = #data.news > 0 and table.concat(data.news, "   ***   ") or "Welcome to The Custos Institute"
+    local strip = (" "):rep(w) .. news
+    offset = offset % #strip + 1
+    put(1, h, (strip:sub(offset) .. (" "):rep(w)):sub(1, w), colors.black, colors.yellow)
+  end
+  screen.setVisible(true)
+end
+
+fit()
+local tick = os.startTimer(0)
+while true do
+  local e, a, m, p = os.pullEvent()
+  if e == "timer" and a == tick then
+    if ticks % 8 == 0 then net.send(SERVER_ID, { a = "monitor" }, "custos") end
+    ticks = ticks + 1
+    draw()
+    tick = os.startTimer(0.25)
+  elseif e == "monitor_resize" then
+    local x, y = mon.getSize()
+    if x ~= w or y ~= h then fit() end
+  elseif e == "rednet_message" and a == SERVER_ID and p == "custos" then
+    local d = net.open(a, m, p)
+    if d and d.doors then
+      local old = cfg.scale
+      data, heard, cfg = d, os.clock(), d.cfg or {}
+      if cfg.scale ~= old then fit() end
+    end
+  end
+end
+]==]
+files["custos_sign"] = [==[
+-- CustOS digital sign: computer with a modem and an advanced monitor
+local net = require("custos_net")
+local SERVER_ID = 0
+peripheral.find("modem", rednet.open)
+local mon = assert(peripheral.find("monitor"), "No monitor attached")
+
+local data, heard, offset, ticks = nil, 0, 0, 0
+local w, h
+local function size(needW, needH) -- biggest text that still fits
+  for s = 5, 0.5, -0.5 do
+    mon.setTextScale(s)
+    w, h = mon.getSize()
+    if w >= needW and h >= needH then return end
+  end
+end
+local function fill(y, bg)
+  mon.setCursorPos(1, y)
+  mon.setBackgroundColor(bg)
+  mon.write((" "):rep(w))
+end
+local function centre(y, s, bg, fg)
+  fill(y, bg)
+  mon.setCursorPos(math.max(1, math.floor((w - #s) / 2) + 1), y)
+  mon.setTextColor(fg or colors.white)
+  mon.write(s)
+end
+local function clear(bg)
+  mon.setBackgroundColor(bg)
+  mon.clear()
+end
+
+local function draw()
+  local s = data and data.sign
+  if not data or os.clock() - heard > 15 then
+    size(14, 3) clear(colors.gray)
+    centre(2, "Sign offline", colors.gray)
+  elseif data.breach then
+    size(12, 5)
+    local bg = ticks % 2 == 0 and colors.red or colors.black
+    clear(bg)
+    local mid = math.ceil(h / 2)
+    centre(mid - 1, "! BREACH !", bg, colors.yellow)
+    centre(mid + 1, "EVACUATE", bg)
+  elseif data.lockdown then
+    size(12, 5)
+    local bg = ticks % 4 < 2 and colors.red or colors.black
+    clear(bg)
+    local mid = math.ceil(h / 2)
+    centre(mid - 1, "! WARNING !", bg, colors.yellow)
+    centre(mid + 1, "LOCKDOWN", bg)
+  elseif not s then
+    size(16, 5) clear(colors.black)
+    centre(2, "CustOS Sign", colors.black)
+    centre(4, "ID: " .. os.getComputerID(), colors.black, colors.yellow)
+  elseif s.kind == "scroll" then
+    size(7, 1)
+    local y = math.ceil(h / 2)
+    local strip = (" "):rep(w) .. "The Custos Institute"
+    offset = offset % #strip + 1
+    clear(s.color)
+    mon.setCursorPos(1, y)
+    mon.setTextColor(colors.white)
+    mon.write((strip:sub(offset) .. (" "):rep(w)):sub(1, w))
+  elseif s.kind == "room" then
+    size(math.max(#s.title + 2, 18), 7)
+    clear(colors.black)
+    for y = 1, 3 do fill(y, s.color) end
+    centre(2, s.title, s.color)
+    if s.dept then centre(5, s.dept:upper(), colors.black) end
+    centre(h - 1, "Clearance: Level " .. s.level, colors.black, colors.yellow)
+  elseif s.kind == "way" then
+    local longest = 16
+    for _, d in ipairs(s.routes) do longest = math.max(longest, #d.name + 6) end
+    size(longest, #s.routes * 2 + 3)
+    clear(colors.black)
+    centre(1, "DIRECTIONS", s.color)
+    for i, d in ipairs(s.routes) do
+      local right = d.arrow == ">"
+      local text = right and d.name .. "  >" or d.arrow .. "  " .. d.name
+      mon.setBackgroundColor(colors.black)
+      mon.setTextColor(colors.white)
+      mon.setCursorPos(right and w - #text or 2, i * 2 + 1)
+      mon.write(text)
+    end
+  elseif s.kind == "welcome" then
+    size(math.max(22, #s.text + 2), 7)
+    clear(s.color)
+    local mid = math.ceil(h / 2)
+    centre(mid - 2, "Welcome to", s.color)
+    centre(mid, "THE CUSTOS INSTITUTE", s.color)
+    centre(mid + 2, s.text, s.color, colors.yellow)
+  else -- notice board
+    size(30, 14)
+    clear(colors.black)
+    centre(1, s.title, s.color)
+    local y = 3
+    local function para(str, fg)
+      repeat
+        local cut = #str > w - 2 and (str:sub(1, w - 2):match(".*() ") or w - 2) or #str
+        mon.setBackgroundColor(colors.black)
+        mon.setTextColor(fg)
+        mon.setCursorPos(2, y)
+        mon.write(str:sub(1, cut))
+        str, y = str:sub(cut + 1), y + 1
+      until str == "" or y > h
+    end
+    for line in (s.text .. "\n"):gmatch("(.-)\n") do para(line, colors.white) end
+    y = y + 1
+    if y < h then para("Announcements", colors.yellow) end
+    for i = #data.news, 1, -1 do
+      if y <= h then para("- " .. data.news[i], colors.lightGray) end
+    end
+  end
+end
+
+local tick = os.startTimer(0)
+while true do
+  local e, a, m, p = os.pullEvent()
+  if e == "timer" and a == tick then
+    if ticks % 16 == 0 then net.send(SERVER_ID, { a = "sign" }, "custos") end
+    ticks = ticks + 1
+    local kind = data and data.sign and data.sign.kind
+    if kind == "scroll" or (data and (data.lockdown or data.breach)) or ticks % 8 == 1 then draw() end
+    tick = os.startTimer(0.3)
+  elseif e == "rednet_message" and a == SERVER_ID and p == "custos" then
+    local d = net.open(a, m, p)
+    if d and d.news then data, heard = d, os.clock() end
+  end
+end
+]==]
+files["custos_control"] = [==[
+-- CustOS monitor controller: advanced computer with a modem
+local net = require("custos_net")
+local SERVER_ID = 0
+peripheral.find("modem", rednet.open)
+local W = term.getSize()
+local seq = 0
+
+local function call(req)
+  seq = seq + 1
+  req.n = seq
+  net.send(SERVER_ID, req, "custos")
+  local timer = os.startTimer(5)
+  while true do
+    local e, a, m, p = os.pullEvent()
+    local b = e == "rednet_message" and a == SERVER_ID and p == "custos" and net.open(a, m, p)
+    if b and b.n == req.n then return b
+    elseif e == "timer" and a == timer then return { err = "Server offline" } end
+  end
+end
+local function breached()
+  local seen, timer = os.clock(), os.startTimer(0)
+  while true do
+    local e, a, m, p = os.pullEvent()
+    if e == "rednet_message" and a == SERVER_ID and p == "custos" then
+      local b = net.open(a, m, p)
+      if b and b.breach == true then seen = os.clock()
+      elseif b and b.breach == false then os.reboot() end
+    elseif e == "timer" and a == timer then
+      if os.clock() - seen > 10 then os.reboot() end
+      local w, h = term.getSize()
+      term.setBackgroundColor(math.random(3) == 1 and colors.red or colors.black)
+      term.clear()
+      term.setTextColor(colors.lime)
+      for _ = 1, 25 do
+        term.setCursorPos(math.random(w), math.random(h))
+        term.write(string.char(math.random(33, 126)))
+      end
+      term.setCursorPos(math.floor(w / 2) - 9, math.floor(h / 2))
+      term.setTextColor(colors.white)
+      term.write(" SYSTEM COMPROMISED ")
+      if term.current().setVisible then term.current().setVisible(true) end
+      timer = os.startTimer(0.3)
+    end
+  end
+end
+local function header(title)
+  term.setBackgroundColor(colors.black)
+  term.clear()
+  term.setCursorPos(1, 1)
+  term.setBackgroundColor(colors.blue)
+  term.setTextColor(colors.white)
+  term.write((" CustOS Control | " .. title .. (" "):rep(W)):sub(1, W))
+  term.setBackgroundColor(colors.black)
+  term.setCursorPos(1, 3)
+end
+-- Returns the clicked row, or nil after 2 idle minutes
+local function menu(title, items)
+  header(title)
+  for i, item in ipairs(items) do
+    term.setCursorPos(2, 1 + i * 2)
+    term.setBackgroundColor(colors.gray)
+    term.write((" " .. item .. (" "):rep(W)):sub(1, W - 2))
+  end
+  local timer = os.startTimer(120)
+  while true do
+    local e, a, x, y = os.pullEvent()
+    if e == "rednet_message" and a == SERVER_ID and y == "custos" then
+      local b = net.open(a, x, y)
+      if b and b.breach then breached() end
+    end
+    if e == "mouse_click" and items[(y - 1) / 2] then return (y - 1) / 2
+    elseif e == "timer" and a == timer then return nil end
+  end
+end
+
+local views = { "overview", "doors", "activity", "auto" }
+local sizes = { false, 0.5, 1, 1.5, 2, 3 }
+local function after(list, v)
+  for i, x in ipairs(list) do if x == v then return list[i % #list + 1] end end
+  return list[1]
+end
+
+local function control()
+  while true do
+    local res = call({ a = "screens" })
+    if res.err then return res.err end
+    local names = {}
+    for i, s in ipairs(res.list) do
+      if i <= 7 then names[i] = "Monitor #" .. s.id end
+    end
+    names[#names + 1] = "Refresh list"
+    names[#names + 1] = "Log out"
+    local pickd = menu("Choose a monitor", names)
+    if not pickd or pickd == #names then return end
+    local s = res.list[pickd]
+    if s and pickd < #names - 1 then
+      local cfg = s.cfg or {}
+      while true do
+        local c = menu("Monitor #" .. s.id, {
+          "View: " .. (cfg.view or "overview") .. "  (click to change)",
+          "Next page", "Previous page",
+          "Text size: " .. (cfg.scale or "auto") .. "  (click to change)", "Back",
+        })
+        if not c then return end
+        if c == 5 then break end
+        if c == 1 then cfg.view, cfg.page = after(views, cfg.view or "overview"), 1
+        elseif c == 2 then cfg.page = (cfg.page or 1) + 1
+        elseif c == 3 then cfg.page = math.max(1, (cfg.page or 1) - 1)
+        elseif c == 4 then cfg.scale = after(sizes, cfg.scale or false) or nil end
+        local r = call({ a = "setscreen", id = s.id, cfg = cfg })
+        if r.err then return r.err end
+      end
+    end
+  end
+end
+
+local message = ""
+while true do
+  header("Admin login")
+  print(message)
+  write("Username: ")
+  local user = read():lower()
+  write("Password: ")
+  local res = call({ a = "login", user = user, pass = read("*") })
+  if res.err then message = res.err
+  else
+    message = control() or ""
+    call({ a = "logout" })
+  end
+end
+]==]
+
+local function write_file(name, text)
+  local f = assert(fs.open(name, "w"), "Cannot write " .. name)
+  f.write(text)
+  f.close()
+end
+
+term.clear()
+term.setCursorPos(1, 1)
+print("CustOS installer. This computer's ID: " .. os.getComputerID())
+local roles = { "custos_server", "custos_client", "custos_door", "custos_monitor", "custos_sign", "custos_control" }
+local role
+repeat
+  write("1 = server, 2 = terminal, 3 = door, 4 = monitor, 5 = sign, 6 = controller: ")
+  role = roles[tonumber(read())]
+until role
+
+local program = files[role]
+if role ~= "custos_server" then
+  local id
+  repeat write("Server's ID number: ") id = tonumber(read()) until id
+  program = program:gsub("local SERVER_ID = 0", "local SERVER_ID = " .. id, 1)
+end
+
+local key
+repeat
+  write("Secret key (same on every computer): ")
+  key = read()
+until #key >= 8 or print("At least 8 characters.")
+
+write_file("custos.key", key)
+write_file("custos_net.lua", files.custos_net)
+write_file("startup.lua", program)
+print("Installed. Rebooting...")
+sleep(2)
+os.reboot()
