@@ -1,5 +1,6 @@
 -- CustOS client v3: save as startup.lua on each TERMINAL (advanced computer)
 -- os.pullEvent = os.pullEventRaw  -- uncomment when finished testing
+local net = require("custos_net")
 local SERVER_ID = 0 -- change to your server's ID
 peripheral.find("modem", rednet.open)
 local W, H = term.getSize()
@@ -8,11 +9,12 @@ local seq = 0
 local function call(req)
   seq = seq + 1
   req.n = seq
-  rednet.send(SERVER_ID, req, "custos")
+  net.send(SERVER_ID, req, "custos")
   local timer = os.startTimer(4)
   while true do
-    local e, a, b = os.pullEvent()
-    if e == "rednet_message" and a == SERVER_ID and type(b) == "table" and b.n == req.n then
+    local e, a, m, p = os.pullEvent()
+    local b = e == "rednet_message" and a == SERVER_ID and p == "custos" and net.open(a, m, p)
+    if b and b.n == req.n then
       if b.err == "expired" then error("expired", 0) end
       if b.err then return nil, b.err end
       return b
@@ -150,7 +152,7 @@ local function editor(title, str, readonly, buttons)
     end
     if e == "key" and os.clock() - pinged > 60 then -- stay logged in while typing
       pinged = os.clock()
-      rednet.send(SERVER_ID, { a = "status" }, "custos")
+      net.send(SERVER_ID, { a = "status" }, "custos")
     end
   end
 end
@@ -264,8 +266,15 @@ local function users()
       local p = l and ask("Their password", true)
       if p then send({ a = "adduser", user = n:lower(), level = l, pass = p }) end
     else
-      local l = ask(choice .. ": new level, or type delete")
+      local l = ask(choice .. ": 1-5, pass, card, nocard, delete")
       if l == "delete" then send({ a = "deluser", user = choice })
+      elseif l == "card" then
+        local c = ask("Card ID (shown on a door screen)")
+        if c then send({ a = "setcard", user = choice, card = c }) end
+      elseif l == "nocard" then send({ a = "setcard", user = choice })
+      elseif l == "pass" then
+        local p = ask("New password for " .. choice, true)
+        if p then send({ a = "setpass", user = choice, pass = p }) end
       elseif l then send({ a = "setlevel", user = choice, level = l }) end
     end
   end
@@ -279,9 +288,13 @@ local function desktop(name)
       level = s.level
       local items = {
         { "Messages" .. (s.unread > 0 and " (" .. s.unread .. " new)" or ""), "msg" },
-        { "Documents", "docs" }, { "Doors", "doors" }, { "Change password", "pass" },
+        { "Documents", "docs" }, { "Doors", "doors" }, { "Change password", "pass" }, { "Set door PIN", "pin" },
       }
-      if level == 5 then items[#items + 1] = { "Manage users", "users" } end
+      if level == 5 then
+        items[#items + 1] = { "Manage users", "users" }
+        items[#items + 1] = { "Activity log", "log" }
+        items[#items + 1] = { "Lockdown: " .. (s.lockdown and "ON" or "off"), "lock" }
+      elseif s.lockdown then items[#items + 1] = { "** LOCKDOWN **" } end
       return items
     end, "Log out")
     if not choice then call({ a = "logout" }) return end
@@ -289,6 +302,17 @@ local function desktop(name)
     elseif choice == "docs" then documents()
     elseif choice == "doors" then doors(level == 5)
     elseif choice == "users" then users()
+    elseif choice == "lock" then send({ a = "lockdown" })
+    elseif choice == "pin" then
+      local p = ask("New door PIN (4-8 digits)", true)
+      if p then send({ a = "setpin", pin = p }) end
+    elseif choice == "log" then
+      local entry = pick("Activity log (newest first)", function()
+        local items, res = {}, call({ a = "log" })
+        for i = res and #res.list or 0, 1, -1 do items[#items + 1] = { res.list[i], res.list[i] } end
+        return items
+      end)
+      if entry then editor("Log entry", entry, true, { "Back" }) end
     else
       local p = ask("New password", true)
       if p then send({ a = "passwd", pass = p }) end
