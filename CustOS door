@@ -47,7 +47,12 @@ end
 while true do
   draw()
   local e, a, x, y = os.pullEvent()
-  if e == "char" then
+  if e == "disk" and disk.getID(a) then
+    local card = disk.getID(a)
+    net.send(SERVER_ID, { a = "card", card = card }, "custos")
+    status = "Card #" .. card
+    disk.eject(a)
+  elseif e == "char" then
     if stage == 1 then user = (user .. a:lower()):sub(1, 24)
     elseif a:match("%d") then press(a) end
   elseif e == "key" and a == keys.enter then press(">")
@@ -59,7 +64,7 @@ while true do
   elseif e == "rednet_message" and a == SERVER_ID then
     local m = net.open(a, x, y)
     if m and (m.a == "open" or m.ok) then open()
-    elseif m and m.err then status = m.err end
+    elseif m and m.err then status = status:match("^Card #%d+") and status:match("^Card #%d+") .. ": " .. m.err or m.err end
   elseif e == "timer" and a == closing then
     redstone.setOutput(SIDE, false)
     status = ""
