@@ -1,36 +1,309 @@
--- CustOS client: save as startup.lua on each TERMINAL computer
-os.pullEvent = os.pullEventRaw -- block Ctrl+T
-local PROTOCOL = "custos"
-local SERVER_ID = 0 -- change to the ID your server prints
-
+-- CustOS client v3: save as startup.lua on each TERMINAL (advanced computer)
+-- os.pullEvent = os.pullEventRaw  -- uncomment when finished testing
+local SERVER_ID = 0 -- change to your server's ID
 peripheral.find("modem", rednet.open)
+local W, H = term.getSize()
+local seq = 0
 
-local function ask(request)
-  rednet.send(SERVER_ID, request, PROTOCOL)
-  local timer = os.startTimer(5)
+local function call(req)
+  seq = seq + 1
+  req.n = seq
+  rednet.send(SERVER_ID, req, "custos")
+  local timer = os.startTimer(4)
   while true do
-    local event, a, b, c = os.pullEvent()
-    if event == "rednet_message" and a == SERVER_ID and c == PROTOCOL
-      and type(b) == "table" then
+    local e, a, b = os.pullEvent()
+    if e == "rednet_message" and a == SERVER_ID and type(b) == "table" and b.n == req.n then
+      if b.err == "expired" then error("expired", 0) end
+      if b.err then return nil, b.err end
       return b
-    elseif event == "timer" and a == timer then
-      return nil
+    elseif e == "timer" and a == timer then
+      return nil, "Server offline"
     end
   end
 end
 
-term.clear()
-term.setCursorPos(1, 1)
-local reply = ask({ hello = true })
+local function at(x, y, s, fg, bg)
+  term.setCursorPos(x, y)
+  term.setTextColor(fg or colors.white)
+  term.setBackgroundColor(bg or colors.black)
+  term.write(s)
+end
+local function bar(y, s, bg) at(1, y, (" " .. s .. (" "):rep(W)):sub(1, W), colors.white, bg) end
+
+local function header(title, buttons)
+  term.setBackgroundColor(colors.black)
+  term.clear()
+  bar(1, "CustOS", colors.blue)
+  bar(2, title, colors.gray)
+  local x, spots = W + 1, {}
+  for i = #(buttons or {}), 1, -1 do
+    local label = " " .. buttons[i] .. " "
+    x = x - #label - 1
+    at(x, 1, label, colors.black, colors.lightBlue)
+    spots[#spots + 1] = { from = x, to = x + #label - 1, name = buttons[i] }
+  end
+  return spots
+end
+local function hit(spots, x, y)
+  if y == 1 then
+    for _, s in ipairs(spots) do
+      if x >= s.from and x <= s.to then return s.name end
+    end
+  end
+end
+
+local function notice(msg)
+  if not msg then return end
+  bar(H, msg, colors.red)
+  sleep(1.5)
+end
+local function send(req)
+  local res, err = call(req)
+  notice(err)
+  return res
+end
+local function ask(label, secret)
+  header(label)
+  at(2, 4, "(leave empty to cancel)", colors.lightGray)
+  at(2, 6, "> ", colors.lightBlue)
+  term.setTextColor(colors.white)
+  term.setCursorBlink(true)
+  local s = read(secret and "*" or nil)
+  if s ~= "" then return s end
+end
+
+-- Clickable, scrollable list that refreshes itself every 2 seconds
+local function pick(title, build, back)
+  local scroll = 0
+  while true do
+    local items = build()
+    local timer = os.startTimer(2)
+    while true do
+      scroll = math.max(0, math.min(scroll, #items - (H - 3)))
+      local spots = header(title, { back or "Back" })
+      for row = 1, H - 3 do
+        local item = items[row + scroll]
+        if item then bar(row + 3, item[1], row % 2 == 0 and colors.black or colors.gray) end
+      end
+      local e, a, x, y = os.pullEvent()
+      if e == "mouse_click" then
+        if hit(spots, x, y) then return nil end
+        local item = y > 3 and items[y - 3 + scroll]
+        if item and item[2] ~= nil then return item[2] end
+      elseif e == "mouse_scroll" then scroll = scroll + a
+      elseif e == "timer" and a == timer then break end
+    end
+  end
+end
+
+-- Text viewer (readonly) and editor. Returns the button clicked and the text.
+local function editor(title, str, readonly, buttons)
+  local lines = {}
+  for line in (str .. "\n"):gmatch("(.-)\n") do
+    while readonly and #line > W do
+      local cut = line:sub(1, W):match(".*() ") or W
+      lines[#lines + 1], line = line:sub(1, cut), line:sub(cut + 1)
+    end
+    lines[#lines + 1] = line
+  end
+  local cx, cy, top, rows, pinged = 1, 1, 0, H - 2, os.clock()
+  while true do
+    local spots = header(title, buttons)
+    local left = math.max(0, cx - W)
+    for r = 1, rows do at(1, r + 2, (lines[r + top] or ""):sub(left + 1, left + W)) end
+    if not readonly then
+      term.setCursorPos(cx - left, cy - top + 2)
+      term.setCursorBlink(cy > top and cy <= top + rows)
+    end
+    local e, a, x, y = os.pullEvent()
+    local l = lines[cy]
+    if e == "mouse_click" then
+      local b = hit(spots, x, y)
+      if b then term.setCursorBlink(false) return b, table.concat(lines, "\n") end
+      if y > 2 then cy = math.min(#lines, top + y - 2) cx = math.min(x + left, #lines[cy] + 1) end
+    elseif e == "mouse_scroll" then
+      top = math.max(0, math.min(top + a, #lines - rows))
+    elseif not readonly and (e == "char" or e == "paste") then
+      lines[cy] = l:sub(1, cx - 1) .. a .. l:sub(cx)
+      cx = cx + #a
+    elseif not readonly and e == "key" then
+      if a == keys.left then cx = math.max(1, cx - 1)
+      elseif a == keys.right then cx = math.min(#l + 1, cx + 1)
+      elseif a == keys.up then cy = math.max(1, cy - 1)
+      elseif a == keys.down then cy = math.min(#lines, cy + 1)
+      elseif a == keys.enter then
+        lines[cy] = l:sub(1, cx - 1)
+        table.insert(lines, cy + 1, l:sub(cx))
+        cy, cx = cy + 1, 1
+      elseif a == keys.backspace then
+        if cx > 1 then
+          lines[cy] = l:sub(1, cx - 2) .. l:sub(cx)
+          cx = cx - 1
+        elseif cy > 1 then
+          cx = #lines[cy - 1] + 1
+          lines[cy - 1] = lines[cy - 1] .. table.remove(lines, cy)
+          cy = cy - 1
+        end
+      end
+      cx = math.min(cx, #lines[cy] + 1)
+      if cy <= top then top = cy - 1 elseif cy > top + rows then top = cy - rows end
+    end
+    if e == "key" and os.clock() - pinged > 60 then -- stay logged in while typing
+      pinged = os.clock()
+      rednet.send(SERVER_ID, { a = "status" }, "custos")
+    end
+  end
+end
+
+local function list(a, poll)
+  local res = call({ a = a, poll = poll })
+  local t = res and res.list or {}
+  if a ~= "inbox" then table.sort(t, function(x, y) return x.name < y.name end) end
+  return t
+end
+
+local function messages()
+  while true do
+    local choice = pick("Messages (newest first)", function()
+      local items, box = { { "+ New message", true } }, list("inbox", true)
+      for i = #box, 1, -1 do items[#items + 1] = { box[i], box[i] } end
+      return items
+    end)
+    if not choice then return end
+    if choice == true then
+      local to = pick("Send to", function()
+        local items = {}
+        for _, u in ipairs(list("users", true)) do items[#items + 1] = { u.name, u.name } end
+        return items
+      end)
+      local msg = to and ask("Message to " .. to)
+      if msg then send({ a = "send", to = to, text = msg }) end
+    else
+      editor("Message", choice, true, { "Back" })
+    end
+  end
+end
+
+local function documents()
+  while true do
+    local choice = pick("Documents", function()
+      local items = { { "+ New document", true } }
+      for _, d in ipairs(list("docs", true)) do
+        items[#items + 1] = { ("[L%d] %s  by %s"):format(d.level, d.name, d.author), d.name }
+      end
+      return items
+    end)
+    if not choice then return end
+    local name, level, str, new = choice, nil, "", choice == true
+    if new then
+      name = ask("Document name (no spaces)")
+      name = name and name:lower()
+      level = name and ask("Clearance level 1-5")
+    else
+      local d = send({ a = "read", doc = name })
+      if d then
+        local b = editor(name, d.text, true, d.canDelete and { "Delete", "Edit", "Back" } or { "Edit", "Back" })
+        if b == "Delete" and ask("Type yes to delete") == "yes" then send({ a = "delete", doc = name }) end
+        if b == "Edit" then str = d.text else name = nil end
+      else name = nil end
+    end
+    if name and (not new or level) then
+      while true do
+        local b
+        b, str = editor("Editing " .. name, str, false, { "Save", "Cancel" })
+        if b == "Cancel" or send({ a = "write", doc = name, level = level, text = str, new = new }) then break end
+      end
+    end
+  end
+end
+
+local function doors(isAdmin)
+  while true do
+    local choice = pick("Doors (click to open)", function()
+      local items = {}
+      for _, d in ipairs(list("doors", true)) do
+        items[#items + 1] = { ("[L%d] %s"):format(d.level, d.name), d.name }
+      end
+      if isAdmin then
+        items[#items + 1] = { "+ Add door", true }
+        items[#items + 1] = { "- Remove door", false }
+      end
+      return items
+    end)
+    if choice == nil then return end
+    if choice == true then
+      local n = ask("Door name")
+      local id = n and ask("Door computer ID")
+      local l = id and ask("Clearance level 1-5")
+      if l then send({ a = "adddoor", door = n:lower(), id = id, level = l }) end
+    elseif choice == false then
+      local n = ask("Door to remove")
+      if n then send({ a = "deldoor", door = n:lower() }) end
+    else
+      if send({ a = "open", door = choice }) then
+        bar(H, "Open signal sent", colors.green)
+        sleep(1)
+      end
+    end
+  end
+end
+
+local function users()
+  while true do
+    local choice = pick("Users (click to manage)", function()
+      local items = { { "+ Add user", true } }
+      for _, u in ipairs(list("users", true)) do
+        items[#items + 1] = { ("[L%d] %s"):format(u.level, u.name), u.name }
+      end
+      return items
+    end)
+    if not choice then return end
+    if choice == true then
+      local n = ask("New username")
+      local l = n and ask("Clearance level 1-5")
+      local p = l and ask("Their password", true)
+      if p then send({ a = "adduser", user = n:lower(), level = l, pass = p }) end
+    else
+      local l = ask(choice .. ": new level, or type delete")
+      if l == "delete" then send({ a = "deluser", user = choice })
+      elseif l then send({ a = "setlevel", user = choice, level = l }) end
+    end
+  end
+end
+
+local function desktop(name)
+  while true do
+    local level = 0
+    local choice = pick("Logged in as " .. name, function()
+      local s = call({ a = "status", poll = true }) or { unread = 0, level = level }
+      level = s.level
+      local items = {
+        { "Messages" .. (s.unread > 0 and " (" .. s.unread .. " new)" or ""), "msg" },
+        { "Documents", "docs" }, { "Doors", "doors" }, { "Change password", "pass" },
+      }
+      if level == 5 then items[#items + 1] = { "Manage users", "users" } end
+      return items
+    end, "Log out")
+    if not choice then call({ a = "logout" }) return end
+    if choice == "msg" then messages()
+    elseif choice == "docs" then documents()
+    elseif choice == "doors" then doors(level == 5)
+    elseif choice == "users" then users()
+    else
+      local p = ask("New password", true)
+      if p then send({ a = "passwd", pass = p }) end
+    end
+  end
+end
+
 while true do
-  if reply then
-    print(reply.out)
-    write(reply.prompt)
-    local input = read(reply.secret and "*" or nil)
-    reply = ask({ input = input })
-  else
-    print("Server offline. Retrying...")
-    sleep(3)
-    reply = ask({ hello = true })
+  local name = ask("Log in: username")
+  local pass = name and ask("Log in: password", true)
+  if pass then
+    name = name:lower()
+    if send({ a = "login", user = name, pass = pass }) then
+      local ok, err = pcall(desktop, name)
+      if not ok and err ~= "expired" then printError(err) sleep(5) end
+    end
   end
 end
