@@ -1,0 +1,36 @@
+-- CustOS client: save as startup.lua on each TERMINAL computer
+os.pullEvent = os.pullEventRaw -- block Ctrl+T
+local PROTOCOL = "custos"
+local SERVER_ID = 0 -- change to the ID your server prints
+
+peripheral.find("modem", rednet.open)
+
+local function ask(request)
+  rednet.send(SERVER_ID, request, PROTOCOL)
+  local timer = os.startTimer(5)
+  while true do
+    local event, a, b, c = os.pullEvent()
+    if event == "rednet_message" and a == SERVER_ID and c == PROTOCOL
+      and type(b) == "table" then
+      return b
+    elseif event == "timer" and a == timer then
+      return nil
+    end
+  end
+end
+
+term.clear()
+term.setCursorPos(1, 1)
+local reply = ask({ hello = true })
+while true do
+  if reply then
+    print(reply.out)
+    write(reply.prompt)
+    local input = read(reply.secret and "*" or nil)
+    reply = ask({ input = input })
+  else
+    print("Server offline. Retrying...")
+    sleep(3)
+    reply = ask({ hello = true })
+  end
+end
