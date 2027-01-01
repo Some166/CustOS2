@@ -1,17 +1,16 @@
--- CustOS server v2: save as startup.lua on the SERVER computer
-os.pullEvent = os.pullEventRaw
-local PROTOCOL, DOOR_PROTOCOL = "custos", "custos_door"
-local FILE, TIMEOUT = "custos.db", 5 * 60 * 1000
-
+-- CustOS server v3: save as startup.lua on the SERVER computer
+-- os.pullEvent = os.pullEventRaw  -- uncomment when finished testing
+local PROTOCOL, FILE, TIMEOUT = "custos", "custos.db", 10 * 60 * 1000
 peripheral.find("modem", rednet.open)
 
-local db = { users = {}, docs = {}, mail = {}, doors = {} }
+local db = {}
 local path = fs.exists(FILE) and FILE or FILE .. ".tmp"
 if fs.exists(path) then
   local f = fs.open(path, "r")
   db = assert(textutils.unserialize(f.readAll()), "Database is damaged")
   f.close()
 end
+for _, k in ipairs({ "users", "docs", "mail", "doors", "unread" }) do db[k] = db[k] or {} end
 
 local function save()
   local f = assert(fs.open(FILE .. ".tmp", "w"), "Cannot save (disk full?)")
@@ -21,13 +20,15 @@ local function save()
   fs.move(FILE .. ".tmp", FILE)
 end
 
-local function valid(s) return s and #s <= 24 and s:match("^[%w_%-]+$") end
+local function valid(s) return type(s) == "string" and #s <= 24 and s:match("^[%w_%-]+$") end
 local function level(s)
   local n = tonumber(s)
   if n and n >= 1 and n <= 5 and n % 1 == 0 then return n end
 end
+local function text(s, max) return type(s) == "string" and s ~= "" and #s <= max end
+local function fail(m) error(m, 0) end
+local function admin(me) if me.level < 5 then fail("Admins only") end end
 
--- First run: create the admin on the server's own screen
 if not next(db.users) then
   local name, pass
   repeat write("New admin name: ") name = read():lower() until valid(name)
@@ -36,167 +37,132 @@ if not next(db.users) then
   save()
 end
 
-local HELP = [[
-docs | read <doc> | write <doc> <level> | delete <doc>
-msg <user> | inbox | clear
-doors | open <door>
-users | passwd | logout]]
-local ADMIN = [[
-adduser <name> <level> | setlevel <name> <level> | deluser <name>
-adddoor <name> <computerID> <level> | deldoor <name>]]
-
-local fails = {} -- computer ID -> { count, locked until }
-
--- Each terminal runs this as its own coroutine
-local function session(id)
-  local out = {}
-  local function say(text) out[#out + 1] = text end
-  local function ask(prompt, secret)
-    local text = table.concat(out, "\n")
-    out = {}
-    return coroutine.yield(text, prompt, secret)
+local H = {}
+function H.status(me, r, name) return { level = me.level, unread = db.unread[name] or 0 } end
+function H.users()
+  local t = {}
+  for n, u in pairs(db.users) do t[#t + 1] = { name = n, level = u.level } end
+  return { list = t }
+end
+function H.docs(me)
+  local t = {}
+  for n, d in pairs(db.docs) do
+    if me.level >= d.level then t[#t + 1] = { name = n, level = d.level, author = d.author } end
   end
-
-  local name
-  say("CustOS login")
-  while not name do
-    local n = ask("User: "):lower()
-    local p = ask("Password: ", true)
-    local f = fails[id] or { count = 0, untilTime = 0 }
-    fails[id] = f
-    if os.epoch("utc") < f.untilTime then
-      say("Terminal locked. Wait a minute.")
-    elseif db.users[n] and db.users[n].pass == p then
-      name, fails[id] = n, nil
-    else
-      f.count = f.count + 1
-      if f.count >= 5 then f.count, f.untilTime = 0, os.epoch("utc") + 60000 end
-      say("Wrong login.")
-    end
+  return { list = t }
+end
+local function getDoc(me, r)
+  local d = db.docs[r.doc]
+  if not d or d.level > me.level then fail("No such document") end
+  return d
+end
+function H.read(me, r, name)
+  local d = getDoc(me, r)
+  return { text = d.text, canDelete = me.level == 5 or d.author == name }
+end
+function H.write(me, r, name)
+  local old, l = db.docs[r.doc], level(r.level)
+  if not valid(r.doc) then fail("Names: letters, numbers, _ -") end
+  if r.new and old then fail("That name is taken") end
+  if old then l = old.level end
+  if not l or l > me.level then fail("Clearance too low") end
+  if type(r.text) ~= "string" or #r.text > 20000 then fail("Document too long") end
+  db.docs[r.doc] = { text = r.text, level = l, author = old and old.author or name }
+  save()
+end
+function H.delete(me, r, name)
+  local d = getDoc(me, r)
+  if me.level < 5 and d.author ~= name then fail("Not allowed") end
+  db.docs[r.doc] = nil save()
+end
+function H.inbox(me, r, name)
+  if db.unread[name] then db.unread[name] = nil save() end
+  return { list = db.mail[name] or {} }
+end
+function H.send(me, r, name)
+  if not db.users[r.to] then fail("No such user") end
+  if not text(r.text, 200) then fail("Message must be 1-200 characters") end
+  local box = db.mail[r.to] or {}
+  box[#box + 1] = name .. ": " .. r.text
+  if #box > 30 then table.remove(box, 1) end
+  db.mail[r.to], db.unread[r.to] = box, (db.unread[r.to] or 0) + 1
+  save()
+end
+function H.doors(me)
+  local t = {}
+  for n, d in pairs(db.doors) do
+    if me.level >= d.level then t[#t + 1] = { name = n, level = d.level } end
   end
-
-  say("Welcome, " .. name .. ". Type help.")
-  if db.mail[name] and #db.mail[name] > 0 then say("You have messages (inbox).") end
-
-  while true do
-    local w = {}
-    for word in ask(name .. "> "):gmatch("%S+") do w[#w + 1] = word end
-    local cmd, a, b, c = w[1], w[2] and w[2]:lower(), w[3], w[4]
-    local me = db.users[name]
-    if not me then return "Account removed." end
-    local admin = me.level == 5
-    local doc = a and db.docs[a]
-
-    if cmd == "help" then
-      say(HELP) if admin then say(ADMIN) end
-    elseif cmd == "logout" then
-      return "Logged out. Press Enter."
-    elseif cmd == "docs" then
-      for title, d in pairs(db.docs) do
-        if me.level >= d.level then say(("[%d] %s (%s)"):format(d.level, title, d.author)) end
-      end
-    elseif cmd == "read" then
-      if doc and me.level >= doc.level then say(doc.text)
-      else say("No such document.") end
-    elseif cmd == "write" then
-      local l = level(b)
-      if not valid(a) or not l then say("Usage: write <doc> <level 1-5>")
-      elseif l > me.level or (doc and doc.level > me.level) then say("Clearance too low.")
-      else
-        say("Type your text. A single . on a line saves. Replaces old text.")
-        local lines = {}
-        while true do
-          local line = ask("")
-          if line == "." then break end
-          lines[#lines + 1] = line
-        end
-        local current = db.docs[a]
-        me = db.users[name]
-        if not me or l > me.level or (current and current.level > me.level) then
-          say("Clearance too low.")
-        else
-          db.docs[a] = { text = table.concat(lines, "\n"), level = l, author = name }
-          save() say("Saved.")
-        end
-      end
-    elseif cmd == "delete" then
-      if doc and me.level >= doc.level and (admin or doc.author == name) then
-        db.docs[a] = nil save() say("Deleted.")
-      else say("Not allowed.") end
-    elseif cmd == "msg" then
-      if not db.users[a] then say("No such user.")
-      else
-        local text = ask("Message: ")
-        db.mail[a] = db.mail[a] or {}
-        if #db.mail[a] >= 30 then table.remove(db.mail[a], 1) end
-        table.insert(db.mail[a], name .. ": " .. text:sub(1, 200))
-        save() say("Sent.")
-      end
-    elseif cmd == "inbox" then
-      say(table.concat(db.mail[name] or {}, "\n"))
-    elseif cmd == "clear" then
-      db.mail[name] = nil save() say("Inbox cleared.")
-    elseif cmd == "doors" then
-      for door, d in pairs(db.doors) do
-        if me.level >= d.level then say(door) end
-      end
-    elseif cmd == "open" then
-      local d = a and db.doors[a]
-      if d and me.level >= d.level then
-        rednet.send(d.id, "open", DOOR_PROTOCOL) say("Open signal sent.")
-      else say("Access denied.") end
-    elseif cmd == "users" then
-      for user, u in pairs(db.users) do say(("[%d] %s"):format(u.level, user)) end
-    elseif cmd == "passwd" then
-      local p = ask("New password: ", true)
-      if p ~= "" and db.users[name] then
-        db.users[name].pass = p save() say("Changed.")
-      end
-    elseif admin and cmd == "adduser" then
-      local l = level(b)
-      if not valid(a) or not l or db.users[a] then say("Bad or taken name, or bad level.")
-      else
-        local p = ask("Their password: ", true)
-        if p ~= "" then db.users[a] = { pass = p, level = l } save() say("Added.") end
-      end
-    elseif admin and cmd == "setlevel" then
-      if db.users[a] and level(b) and a ~= name then
-        db.users[a].level = level(b) save() say("Updated.")
-      else say("Can't do that.") end
-    elseif admin and cmd == "deluser" then
-      if db.users[a] and a ~= name then
-        db.users[a], db.mail[a] = nil, nil save() say("Removed.")
-      else say("Can't do that.") end
-    elseif admin and cmd == "adddoor" then
-      if valid(a) and tonumber(b) and level(c) then
-        db.doors[a] = { id = tonumber(b), level = level(c) } save() say("Door added.")
-      else say("Usage: adddoor <name> <computerID> <level>") end
-    elseif admin and cmd == "deldoor" then
-      if a then db.doors[a] = nil save() say("Door removed.") end
-    else
-      say("Unknown command.")
-    end
-  end
+  return { list = t }
+end
+function H.open(me, r)
+  local d = db.doors[r.door]
+  if not d or d.level > me.level then fail("Access denied") end
+  rednet.send(d.id, "open", "custos_door")
+end
+function H.passwd(me, r)
+  if not text(r.pass, 50) then fail("Bad password") end
+  me.pass = r.pass save()
+end
+function H.adduser(me, r)
+  admin(me)
+  if not valid(r.user) or db.users[r.user] then fail("Bad or taken name") end
+  if not level(r.level) or not text(r.pass, 50) then fail("Bad level or password") end
+  db.users[r.user] = { pass = r.pass, level = level(r.level) } save()
+end
+function H.setlevel(me, r, name)
+  admin(me)
+  if not db.users[r.user] or r.user == name or not level(r.level) then fail("Can't do that") end
+  db.users[r.user].level = level(r.level) save()
+end
+function H.deluser(me, r, name)
+  admin(me)
+  if r.user == name then fail("Can't delete yourself") end
+  db.users[r.user or ""], db.mail[r.user or ""], db.unread[r.user or ""] = nil, nil, nil save()
+end
+function H.adddoor(me, r)
+  admin(me)
+  if not valid(r.door) or not tonumber(r.id) or not level(r.level) then fail("Bad door details") end
+  db.doors[r.door] = { id = tonumber(r.id), level = level(r.level) } save()
+end
+function H.deldoor(me, r)
+  admin(me)
+  db.doors[r.door or ""] = nil save()
 end
 
-local sessions = {}
+local sessions, fails = {}, {}
+local function handle(id, r)
+  local now = os.epoch("utc")
+  if r.a == "login" then
+    sessions[id] = nil
+    local f = fails[id] or { n = 0, untilTime = 0 }
+    fails[id] = f
+    if now < f.untilTime then fail("Locked. Wait a minute.") end
+    local u = db.users[r.user]
+    if not u or u.pass ~= r.pass then
+      f.n = f.n + 1
+      if f.n >= 5 then f.n, f.untilTime = 0, now + 60000 end
+      fail("Wrong login")
+    end
+    fails[id], sessions[id] = nil, { name = r.user, seen = now }
+    return {}
+  end
+  local s = sessions[id]
+  local me = s and db.users[s.name]
+  if not me or now - s.seen > TIMEOUT then sessions[id] = nil fail("expired") end
+  if not r.poll then s.seen = now end
+  if r.a == "logout" then sessions[id] = nil return {} end
+  if not H[r.a] then fail("Unknown request") end
+  return H[r.a](me, r, s.name) or {}
+end
+
 print("CustOS server running. ID: " .. os.getComputerID())
 while true do
-  local id, msg = rednet.receive(PROTOCOL)
-  if type(msg) == "table" then
-    local s = sessions[id]
-    local input = type(msg.input) == "string" and msg.input or nil
-    local ok, out, prompt, secret
-    if not s or msg.hello or not input or os.epoch("utc") - s.seen > TIMEOUT then
-      s = { co = coroutine.create(session) }
-      sessions[id] = s
-      ok, out, prompt, secret = coroutine.resume(s.co, id)
-    else
-      ok, out, prompt, secret = coroutine.resume(s.co, input)
-    end
-    s.seen = os.epoch("utc")
-    if not ok then printError(out) out = "Server error." end
-    if coroutine.status(s.co) == "dead" then sessions[id], prompt = nil, "" end
-    rednet.send(id, { out = out, prompt = prompt or "", secret = secret }, PROTOCOL)
+  local id, r = rednet.receive(PROTOCOL)
+  if type(r) == "table" then
+    local ok, res = pcall(handle, id, r)
+    if not ok then res = { err = tostring(res) } end
+    res.n = r.n
+    rednet.send(id, res, PROTOCOL)
   end
 end
